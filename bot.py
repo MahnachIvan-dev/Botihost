@@ -123,7 +123,7 @@ elif _cashier_env in ("0", "false", "no", "off", "выкл"):
 else:
     INTERNAL_CASHIER_MODE = "auto"
 INTERNAL_CASHIER = INTERNAL_CASHIER_MODE  # для обратной совместимости и логов
-BOTHOST_VERSION = "9.9"
+BOTHOST_VERSION = "10.0"
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 BOTS_DIR = DATA_DIR / "bots"
@@ -348,6 +348,7 @@ def init_db():
         c.execute("CREATE INDEX IF NOT EXISTS idx_payment_audits_user ON payment_audits(user_id, created_at DESC)")
         c.execute("CREATE TABLE IF NOT EXISTS bot_archives (id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER NOT NULL, message_id INTEGER NOT NULL, file_id TEXT NOT NULL, filename TEXT NOT NULL, created_at TEXT NOT NULL)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_bot_archives_bot ON bot_archives(bot_id, id DESC)")
+        c.execute("""CREATE TABLE IF NOT EXISTS bot_archive_policy (bot_id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL, updated_by INTEGER)""")
 
         cols = {row[1] for row in c.execute("PRAGMA table_info(bots)").fetchall()}
         if "entry_point" not in cols:
@@ -840,7 +841,12 @@ def unfreeze_bot(bid):
 
 
 def delete_bot_record(bid):
-    _db_retry(lambda conn: conn.execute("DELETE FROM bots WHERE id = ?", (bid,)))
+    """Remove a project and all archive indexes."""
+    def op(conn):
+        conn.execute("DELETE FROM bot_archives WHERE bot_id = ?", (bid,))
+        conn.execute("DELETE FROM bot_archive_policy WHERE bot_id = ?", (bid,))
+        conn.execute("DELETE FROM bots WHERE id = ?", (bid,))
+    _db_retry(op)
 
 
 # ─────────────── ЗАЯВКИ / ПРОМОКОДЫ / СТАТИСТИКА ───────────────
@@ -1190,8 +1196,49 @@ def build_bot_archive(bot_dir: Path, target_zip: Path):
                 z.write(fp, fp.relative_to(bot_dir).as_posix())
 
 
+async def purge_bot_archives(bot_id: int):
+    """Delete every Telegram backup known for a project and clear its archive index."""
+    rows = _db_read(lambda conn: conn.execute("SELECT id, message_id FROM bot_archives WHERE bot_id=? ORDER BY id DESC", (bot_id,)).fetchall())
+    remote = 0
+    for row in rows:
+        try:
+            if FILE_STORAGE_CHANNEL_ID and row[1]:
+                await bot.delete_message(FILE_STORAGE_CHANNEL_ID, row[1])
+                remote += 1
+        except Exception as e:
+            logger.warning("Cannot delete Telegram archive for bot #%s (message %s): %s", bot_id, row[1], e)
+    _db_retry(lambda conn: conn.execute("DELETE FROM bot_archives WHERE bot_id=?", (bot_id,)))
+    return len(rows), remote
+
+
+async def prune_bot_archives(bot_id: int):
+    """Keep only the newest configured number of project archives."""
+    rows = _db_read(lambda conn: conn.execute("SELECT id, message_id FROM bot_archives WHERE bot_id=? ORDER BY id DESC", (bot_id,)).fetchall())
+    stale = rows[MAX_BOT_ARCHIVES:]
+    if not stale:
+        return 0
+    ids = []
+    for row in stale:
+        ids.append(row[0])
+        try:
+            if FILE_STORAGE_CHANNEL_ID and row[1]:
+                await bot.delete_message(FILE_STORAGE_CHANNEL_ID, row[1])
+        except Exception as e:
+            logger.warning("Cannot delete old backup for bot #%s: %s", bot_id, e)
+    marks = ",".join("?" for _ in ids)
+    _db_retry(lambda conn: conn.execute("DELETE FROM bot_archives WHERE id IN (" + marks + ")", tuple(ids)))
+    return len(ids)
+
+
 async def _archive_bot_files_unlocked(bot_id: int):
-    """Сохраняет актуальные файлы бота в Telegram Storage Channel."""
+    """Archive only projects that still exist and have archiving enabled."""
+    if not get_bot(bot_id):
+        logger.info("Archive skipped for deleted bot #%s.", bot_id)
+        return False
+    policy = _db_read(lambda conn: conn.execute("SELECT enabled FROM bot_archive_policy WHERE bot_id=?", (bot_id,)).fetchone())
+    if policy and not policy[0]:
+        logger.info("Archive disabled for bot #%s.", bot_id)
+        return False
     if not FILE_STORAGE_CHANNEL_ID:
         logger.warning("BOT_FILES_STORAGE_CHANNEL_ID/STORAGE_CHANNEL_ID не задан — архив #%s только локальный", bot_id)
         return False
@@ -1220,9 +1267,16 @@ async def _archive_bot_files_unlocked(bot_id: int):
             f"ENTRY_POINT=<code>{html.escape(ep)}</code>\n"
             f"DATE=<code>{datetime.now().isoformat()}</code>"
         ), parse_mode="HTML")
+        if not get_bot(bot_id):
+            try:
+                await bot.delete_message(FILE_STORAGE_CHANNEL_ID, msg.message_id)
+            except Exception:
+                pass
+            return False
         _db_retry(lambda conn: conn.execute(
             "INSERT INTO bot_archives(bot_id,message_id,file_id,filename,created_at) VALUES(?,?,?,?,?)",
             (bot_id, msg.message_id, msg.document.file_id, tmp.name, datetime.now().isoformat())))
+        await prune_bot_archives(bot_id)
         logger.info("📦 Файлы бота #%s сохранены в Storage Channel (message_id=%s)", bot_id, msg.message_id)
         return True
     except Exception as e:
@@ -1242,7 +1296,14 @@ async def archive_bot_files(bot_id: int):
 
 
 async def restore_bot_files(bot_id: int):
-    """Восстанавливает архив без удаления текущего проекта до успешной проверки ZIP."""
+    """Restore only a registered project with archiving enabled."""
+    if not get_bot(bot_id):
+        logger.warning("Restore blocked for deleted bot #%s.", bot_id)
+        return False
+    policy = _db_read(lambda conn: conn.execute("SELECT enabled FROM bot_archive_policy WHERE bot_id=?", (bot_id,)).fetchone())
+    if policy and not policy[0]:
+        logger.info("Restore skipped for bot #%s: archiving disabled.", bot_id)
+        return False
     bot_dir = BOTS_DIR / f"bot_{bot_id}"
     archives = _db_read(lambda conn: conn.execute(
         "SELECT file_id FROM bot_archives WHERE bot_id=? ORDER BY id DESC LIMIT 1", (bot_id,)
@@ -2444,6 +2505,7 @@ MAX_ZIP_UNCOMPRESSED = max(MAX_UPLOAD_BYTES, int(os.environ.get("MAX_ZIP_UNCOMPR
 MAX_ZIP_RATIO = max(20, min(1000, int(os.environ.get("MAX_ZIP_RATIO", "200"))))
 MAX_ZIP_DEPTH = max(3, min(30, int(os.environ.get("MAX_ZIP_DEPTH", "12"))))
 MAX_TELEGRAM_ARCHIVE_BYTES = 49 * 1024 * 1024
+MAX_BOT_ARCHIVES = max(1, min(10, int(os.environ.get("MAX_BOT_ARCHIVES", "3"))))
 # Global storage guard. Existing files are never deleted when a limit is reached.
 MAX_TOTAL_BOTS_BYTES = max(256, int(os.environ.get("MAX_TOTAL_BOTS_MB", "2048"))) * 1024 * 1024
 MIN_FREE_DISK_BYTES = max(64, int(os.environ.get("MIN_FREE_DISK_MB", "256"))) * 1024 * 1024
