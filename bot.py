@@ -69,7 +69,14 @@ import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict
-from collections import deque
+from collections import Counter, deque
+
+from dotenv import load_dotenv
+
+load_dotenv(override=False)
+
+from payment_transitions import transition_pending_request, verify_service_result_signature
+from health_checks import inspect_project
 
 from aiogram import Bot, Dispatcher, types, F, BaseMiddleware
 from aiogram.exceptions import (TelegramConflictError, TelegramUnauthorizedError, TelegramRetryAfter,
@@ -91,8 +98,11 @@ except ImportError:
 # ═══════════════════════════════════════════════════════════════
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-OWNER_ID = int(os.environ.get("OWNER_ID", "8269807543"))
-OWNER_USERNAME = os.environ.get("OWNER_USERNAME", "ivan_unreal")
+try:
+    OWNER_ID = int(os.environ.get("OWNER_ID", "") or "0")
+except ValueError:
+    OWNER_ID = 0
+OWNER_USERNAME = os.environ.get("OWNER_USERNAME", "").strip().lstrip("@")
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 
 VERIFIER_BOT_USERNAME = os.environ.get("VERIFIER_BOT", "BotHostoplatiBot").lstrip("@")
@@ -862,11 +872,13 @@ def get_payment_request(rid):
 
 
 def approve_payment(rid):
-    _db_retry(lambda conn: conn.execute("UPDATE payment_requests SET status = 'approved', processed_at = ? WHERE id = ?", (datetime.now().isoformat(), rid)))
+    return _db_retry(lambda conn: transition_pending_request(
+        conn, rid, "approved", datetime.now().isoformat()))
 
 
 def reject_payment(rid):
-    _db_retry(lambda conn: conn.execute("UPDATE payment_requests SET status = 'rejected', processed_at = ? WHERE id = ?", (datetime.now().isoformat(), rid)))
+    return _db_retry(lambda conn: transition_pending_request(
+        conn, rid, "rejected", datetime.now().isoformat()))
 
 
 def user_has_pending_request(uid):
@@ -1004,12 +1016,41 @@ def user_flag_emoji(u, vip_map=None):
     return "👤"
 
 
+BOT_STATE_EMOJI = {
+    "running": "🟢",
+    "stopped": "🔴",
+    "error": "🟠",
+    "frozen": "🧊",
+}
+BOT_STATE_LABEL = {
+    "running": "Работает",
+    "stopped": "Остановлен",
+    "error": "Ошибка запуска",
+    "frozen": "Заморожен",
+}
+
+
+def bot_runtime_state(bot_row):
+    """Report the process state, not just the last value stored in SQLite."""
+    if bot_row[6]:
+        return "frozen"
+    proc = running_bots.get(bot_row[0])
+    if proc is not None:
+        try:
+            if proc.poll() is None:
+                return "running"
+            return "error"
+        except Exception:
+            logger.exception("Не удалось проверить процесс бота #%s", bot_row[0])
+    return "error" if len(bot_row) > 4 and bot_row[4] == "error" else "stopped"
+
+
+def bot_access_allowed(user_id, bot_row):
+    return bool(bot_row and (bot_row[1] == user_id or is_admin(user_id)))
+
+
 def bot_status_emoji(b):
-    if b[0] in running_bots:
-        return "🟢"
-    if b[6]:
-        return "🧊"
-    return "🔴"
+    return BOT_STATE_EMOJI[bot_runtime_state(b)]
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -1418,12 +1459,20 @@ def list_bot_files(bot_id):
     if not bot_dir.exists():
         return []
     files = []
-    for root, dirs, fs in os.walk(bot_dir):
-        dirs[:] = [d for d in dirs if d not in {".venv", "__pycache__", ".git"}]
-        for f in fs:
-            if f in ("wrapper.py", "bot.log", ".requirements.installed"):
+    for root, dirs, fs in os.walk(bot_dir, followlinks=False):
+        base = Path(root)
+        dirs[:] = [d for d in dirs
+                   if d not in {".venv", "__pycache__", ".git"} and not (base / d).is_symlink()]
+        for name in fs:
+            if name in ("wrapper.py", "bot.log", ".requirements.installed"):
                 continue
-            files.append((str(Path(root) / f).replace(str(bot_dir) + "/", ""), (Path(root) / f).stat().st_size))
+            path = base / name
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                files.append((path.relative_to(bot_dir).as_posix(), path.stat().st_size))
+            except OSError:
+                continue
     return files
 
 
@@ -1995,11 +2044,12 @@ def main_menu_kb(uid):
     if urgent:
         buttons.append([InlineKeyboardButton(text="⚠️ Продлить подписку", callback_data="myslots")])
     buttons += [
-        [InlineKeyboardButton(text="💳 Тарифы", callback_data="buy"),
-         InlineKeyboardButton(text="🎁 Промокод", callback_data="promo_enter")],
+        [InlineKeyboardButton(text="📊 Обзор", callback_data="overview")],
         [InlineKeyboardButton(text="➕ Новый бот", callback_data="upload")],
         [InlineKeyboardButton(text="🤖 Мои проекты", callback_data="mybots"),
          InlineKeyboardButton(text="📦 Моя подписка", callback_data="myslots")],
+        [InlineKeyboardButton(text="💳 Тарифы", callback_data="buy"),
+         InlineKeyboardButton(text="🎁 Промокод", callback_data="promo_enter")],
         [InlineKeyboardButton(text="ℹ️ Как это работает", callback_data="help")],
     ]
     if is_admin(uid):
@@ -2007,13 +2057,73 @@ def main_menu_kb(uid):
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
+def account_overview_text(uid):
+    bots = get_user_bots(uid)
+    limits = get_limits(uid)
+    counts = Counter(bot_runtime_state(row) for row in bots)
+    used = len(bots)
+
+    if limits["unlimited"]:
+        capacity_line = "♾ <b>Лимит проектов:</b> без ограничений"
+    else:
+        slots = max(0, int(limits.get("slots") or 0))
+        ratio = used / slots if slots else (1.0 if used else 0.0)
+        capacity_line = f"🧩 <b>Слоты:</b> {bar(ratio, 8)} <code>{used}/{slots}</code>"
+
+    lines = [
+        "📊 <b>Обзор BotHost</b>",
+        "",
+        f"📦 <b>Доступ:</b> {html.escape(limits_line(uid))}",
+        capacity_line,
+        "",
+        f"🤖 <b>Проекты:</b> {used}",
+        f"🟢 Работают: <b>{counts['running']}</b>",
+        f"🟠 Ошибка запуска: <b>{counts['error']}</b>",
+        f"🔴 Остановлены: <b>{counts['stopped']}</b>",
+        f"🧊 Заморожены: <b>{counts['frozen']}</b>",
+    ]
+    if limits.get("until"):
+        try:
+            expires = datetime.fromisoformat(limits["until"])
+            lines.extend(["", f"⏳ <b>Срок:</b> до {fmt_dt(expires)} · {human_left(expires.isoformat())}"])
+        except (TypeError, ValueError):
+            lines.extend(["", "⚠️ Не удалось прочитать срок подписки — проверь данные тарифа."])
+    if user_payment_hold(uid):
+        lines.extend(["", "⏸ <b>Доступ временно приостановлен владельцем.</b>"])
+    elif not bots:
+        lines.extend(["", "✨ Проектов пока нет — загрузи первый Python-бот."])
+    lines.extend(["", f"🕒 Обновлено: {datetime.now().strftime('%d.%m.%Y %H:%M')}"])
+    return "\n".join(lines)
+
+
+def account_overview_kb(uid):
+    can_add, _ = can_add_bot(uid)
+    primary = InlineKeyboardButton(
+        text="➕ Новый проект" if can_add else "💳 Выбрать тариф",
+        callback_data="upload" if can_add else "buy",
+    )
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [primary],
+        [InlineKeyboardButton(text="🤖 Мои проекты", callback_data="mybots"),
+         InlineKeyboardButton(text="📦 Подписка", callback_data="myslots")],
+        [InlineKeyboardButton(text="🔄 Обновить", callback_data="overview"),
+         InlineKeyboardButton(text="🏠 Меню", callback_data="back_main")],
+    ])
+
+
 # ═══════════════════════════════════════════════════════════════
 # 🔗 СВЯЗЬ С ИИ-КАССИРОМ ЧЕРЕЗ КАНАЛ
 # Кассир пишет в канал: /auto_grant USER_ID PLAN GRANT_ID SIGNATURE
 # ═══════════════════════════════════════════════════════════════
 
+def is_sync_channel_post(message: types.Message) -> bool:
+    return bool(SYNC_CHANNEL_ID and message.chat and message.chat.id == SYNC_CHANNEL_ID)
+
+
 @dp.channel_post(F.text.startswith("/payment_request"))
 async def channel_payment_request(message: types.Message):
+    if not is_sync_channel_post(message):
+        return
     try:
         parts = message.text.strip().split()
         if len(parts) < 5 or not SYNC_SECRET:
@@ -2035,6 +2145,8 @@ async def channel_payment_request(message: types.Message):
 
 @dp.channel_post(F.text.startswith("/payment_result"))
 async def channel_payment_result(message: types.Message):
+    if not is_sync_channel_post(message):
+        return
     try:
         parts = message.text.strip().split()
         if len(parts) < 6 or not SYNC_SECRET:
@@ -2120,6 +2232,8 @@ async def notify_owner_payment_audit(grant_id: str, force: bool = False) -> bool
 @dp.channel_post(F.text.startswith("/payment_audit"))
 async def channel_payment_audit(message: types.Message):
     """Receives a signed post-approval owner audit request from the cashier."""
+    if not is_sync_channel_post(message):
+        return
     try:
         parts = (message.text or "").strip().split()
         if len(parts) != 6 or not SYNC_SECRET:
@@ -2270,21 +2384,30 @@ async def callback_payment_audit(call: types.CallbackQuery):
 
 @dp.channel_post(F.text.startswith("/service_payment_result"))
 async def channel_service_payment_result(message: types.Message):
-    """Оплата доп. услуг кассира (видео/анимации).
-
-    В BotHost таких услуг нет — раньше сообщение просто пропадало в тишине.
-    Теперь фиксируем в логе и уведомляем владельца, чтобы оплаченная услуга
-    не потерялась. Включай услуги в кассире (CASHIER_SERVICES=1) только если
-    выдаёшь их вручную.
-    """
+    """Accept signed service results only from the configured private sync channel."""
+    if not is_sync_channel_post(message) or not SYNC_SECRET:
+        return
     try:
-        parts = message.text.strip().split()
-        if len(parts) < 6:
+        parts = (message.text or "").strip().split()
+        if len(parts) not in (6, 7):
             return
         uid = int(parts[1])
         service_key = parts[2]
         result = parts[3].upper()
         grant_id = parts[4]
+        signature = parts[5]
+        request_id = parts[6] if len(parts) == 7 else ""
+        if (service_key not in {"video", "animation"}
+                or result not in {"APPROVED", "REJECTED"}
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", grant_id)
+                or (request_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", request_id))):
+            return
+        if not verify_service_result_signature(
+            SYNC_SECRET, uid, service_key, result, grant_id, signature, request_id
+        ):
+            logger.warning("Отклонён service_payment_result с неверной подписью")
+            return
+
         logger.warning("💰 Оплачена услуга кассира: service=%s user=%s result=%s grant=%s — "
                        "в BotHost услуг нет, выдай вручную.", service_key, uid, result, grant_id)
         if result == "APPROVED":
@@ -2306,6 +2429,8 @@ async def channel_service_payment_result(message: types.Message):
 @dp.channel_post(F.text.startswith("/auto_grant"))
 async def channel_auto_grant(message: types.Message):
     """Выдача подписки от кассира: /auto_grant USER_ID PLAN GRANT_ID SIGNATURE."""
+    if not is_sync_channel_post(message):
+        return
     try:
         parts = message.text.strip().split()
         if len(parts) < 5 or not SYNC_SECRET:
@@ -2389,19 +2514,42 @@ async def cmd_start(message: types.Message, state: FSMContext):
     if badges:
         sub_line = " · ".join(badges) + "\n" + sub_line
     text = (
-        f"👋 <b>Привет, {name}!</b>\n\n"
-        f"Добро пожаловать в <b>BotHost</b> — загрузил проект, настроил переменные и запускаешь. 🚀\n\n"
+        f"✨ <b>BotHost · твой центр управления</b>\n\n"
+        f"👋 Привет, <b>{name}</b>!\n"
+        "Загружай Python-проекты, запускай их и следи за состоянием в одном месте.\n\n"
         f"{sub_line}\n\n"
-        f"<b>Что умеет хостинг:</b>\n"
-        f"• 📦 .py и .zip проекты\n"
-        f"• 📚 автоматическая установка библиотек\n"
-        f"• 🔄 авто-рестарт и контроль состояния\n"
-        f"• 📄 логи + 🧠 ИИ-помощник\n"
-        f"• ⚙️ переменные окружения без .env-файлов\n"
-        f"• 🔔 напоминание об оплате за 3 дня до конца\n\n"
-        f"Выбери действие ниже — дальше всё делается кнопками."
+        "<b>Всё важное — под рукой:</b>\n"
+        "📦 загрузка .py и .zip · ⚙️ переменные окружения\n"
+        "🔄 авто-рестарт · 📄 логи · 🧠 помощник по ошибкам\n\n"
+        "👇 Выбери действие. Для быстрой сводки нажми «📊 Обзор» или отправь /status."
     )
     await message.answer(text, reply_markup=main_menu_kb(message.from_user.id), parse_mode="HTML")
+
+
+@dp.message(Command("status"))
+async def cmd_status(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        account_overview_text(message.from_user.id),
+        reply_markup=account_overview_kb(message.from_user.id),
+        parse_mode="HTML",
+    )
+
+
+@dp.callback_query(F.data == "overview")
+async def cb_overview(call: types.CallbackQuery, state: FSMContext):
+    if state:
+        await state.clear()
+    text = account_overview_text(call.from_user.id)
+    markup = account_overview_kb(call.from_user.id)
+    try:
+        await call.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
+    except TelegramBadRequest:
+        try:
+            await call.message.answer(text, reply_markup=markup, parse_mode="HTML")
+        except Exception:
+            logger.exception("Не удалось показать обзор аккаунта пользователю %s", call.from_user.id)
+    await call.answer()
 
 
 @dp.message(Command("cancel"))
@@ -3333,7 +3481,9 @@ async def cb_help(call: types.CallbackQuery, state: FSMContext):
         "<b>⚡ ИИ-кассир:</b> в тарифах кнопка «Оплатить через ИИ» — скинь скрин перевода, "
         "подписка выдаётся сразу.\n\n"
         "<b>📁 Файлы:</b> Мои боты → бот → Файлы / Добавить файл\n"
-        "<b>⚙️ Переменные:</b> Мои боты → бот → Переменные (без .env-файлов)"
+        "<b>🩺 Проверка проекта:</b> бот → «Проверить проект» — точка входа, синтаксис, зависимости и размер\n"
+        "<b>⚙️ Переменные:</b> Мои боты → бот → Переменные (без .env-файлов)\n"
+        "<b>📊 Обзор:</b> кнопка в меню или команда /status"
     )
     await call.message.edit_text(
         text,
@@ -3363,7 +3513,7 @@ async def cb_mybots(call: types.CallbackQuery, state: FSMContext = None):
             parse_mode="HTML")
     kb = []
     for b in bots:
-        st = "🟢" if b[0] in running_bots else ("🧊" if b[6] else "🔴")
+        st = BOT_STATE_EMOJI[bot_runtime_state(b)]
         name = (b[2] or "?")[:22]
         kb.append([InlineKeyboardButton(text=f"{st} #{b[0]} • {name}", callback_data=f"bot:{b[0]}")])
     kb.append([InlineKeyboardButton(text="📤 Загрузить ещё", callback_data="upload")])
@@ -3384,7 +3534,8 @@ async def cb_bot_detail(call: types.CallbackQuery, state: FSMContext = None):
     if not b or (b[1] != call.from_user.id and not is_admin(call.from_user.id)):
         return await call.answer("❌ Нет доступа", show_alert=True)
 
-    status = "🧊 Заморожен" if b[6] else ("🟢 Работает" if bid in running_bots else "🔴 Остановлен")
+    runtime_state = bot_runtime_state(b)
+    status = f"{BOT_STATE_EMOJI[runtime_state]} {BOT_STATE_LABEL[runtime_state]}"
     auto_r = "ВКЛ ✅" if (len(b) > 8 and b[8] == 1) else "ВЫКЛ ❌"
     ep = b[7] if len(b) > 7 else "user_bot.py"
     lim_text = limits_line(b[1])
@@ -3398,6 +3549,7 @@ async def cb_bot_detail(call: types.CallbackQuery, state: FSMContext = None):
         [InlineKeyboardButton(text="📁 Файлы", callback_data=f"files:{bid}"),
          InlineKeyboardButton(text="⚙️ Переменные", callback_data=f"envmenu:{bid}")],
         [InlineKeyboardButton(text="📄 Точка входа", callback_data=f"entry:{bid}")],
+        [InlineKeyboardButton(text="🩺 Проверить проект", callback_data=f"health:{bid}")],
         [InlineKeyboardButton(text="🧠 AI Поиск ошибки", callback_data=f"ai:{bid}")],
         [InlineKeyboardButton(text="🗑 Удалить", callback_data=f"del:{bid}")]
     ]
@@ -3421,6 +3573,45 @@ async def cb_bot_detail(call: types.CallbackQuery, state: FSMContext = None):
         await call.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=kb), parse_mode="HTML")
     except Exception:
         await call.message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=kb), parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("health:"))
+async def cb_health(call: types.CallbackQuery):
+    try:
+        bid = int(call.data.split(":", 1)[1])
+    except (AttributeError, ValueError):
+        return await call.answer("Некорректный номер проекта.", show_alert=True)
+    b = get_bot(bid)
+    if not bot_access_allowed(call.from_user.id, b):
+        return await call.answer("❌ Нет доступа", show_alert=True)
+
+    await call.answer("🩺 Проверяю файлы и точку входа…")
+    bot_dir = BOTS_DIR / f"bot_{bid}"
+    entry_point = (b[7] if len(b) > 7 else "") or ""
+    try:
+        project_size = await asyncio.to_thread(directory_size, bot_dir)
+        checks = await asyncio.to_thread(
+            inspect_project, bot_dir, entry_point, project_size, MAX_PROJECT_BYTES
+        )
+    except Exception as exc:
+        logger.exception("Проверка проекта #%s завершилась ошибкой", bid)
+        checks = [("error", f"Проверка не завершилась: {type(exc).__name__}.")]
+
+    runtime_state = bot_runtime_state(b)
+    runtime_level = "ok" if runtime_state == "running" else ("warn" if runtime_state in {"error", "frozen"} else "info")
+    checks.insert(0, (runtime_level, f"Состояние: {BOT_STATE_LABEL[runtime_state]}."))
+    icons = {"ok": "✅", "info": "ℹ️", "warn": "⚠️", "error": "❌"}
+    details = "\n".join(f"{icons.get(level, '•')} {html.escape(message)}" for level, message in checks)
+    text = f"🩺 <b>Проверка проекта #{bid}</b>\n\n{details}\n\n<i>Проверка ничего не запускает и не меняет в файлах.</i>"
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔄 Проверить снова", callback_data=f"health:{bid}")],
+        [InlineKeyboardButton(text="📄 Логи", callback_data=f"logs:{bid}"),
+         InlineKeyboardButton(text="« К проекту", callback_data=f"bot:{bid}")],
+    ])
+    try:
+        await call.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
+    except TelegramBadRequest:
+        await call.message.answer(text, reply_markup=markup, parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("entry:"))
@@ -3631,7 +3822,12 @@ async def env_saved(message: types.Message, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("ai:"))
 async def cb_ai(call: types.CallbackQuery):
-    bid = int(call.data.split(":")[1])
+    try:
+        bid = int(call.data.split(":", 1)[1])
+    except (AttributeError, ValueError):
+        return await call.answer("Некорректный номер проекта.", show_alert=True)
+    if not bot_access_allowed(call.from_user.id, get_bot(bid)):
+        return await call.answer("❌ Нет доступа", show_alert=True)
     logs = get_bot_logs(bid, 80)
     if not logs:
         return await call.answer("📭 Логи пустые", show_alert=True)
@@ -3668,9 +3864,14 @@ async def cb_logs(call: types.CallbackQuery, state: FSMContext = None):
 
 @dp.callback_query(F.data.startswith("downlog:"))
 async def cb_downlog(call: types.CallbackQuery):
-    bid = int(call.data.split(":")[1])
+    try:
+        bid = int(call.data.split(":", 1)[1])
+    except (AttributeError, ValueError):
+        return await call.answer("Некорректный номер проекта.", show_alert=True)
+    if not bot_access_allowed(call.from_user.id, get_bot(bid)):
+        return await call.answer("❌ Нет доступа", show_alert=True)
     lp = BOTS_DIR / f"bot_{bid}" / "bot.log"
-    if lp.exists() and lp.stat().st_size > 0:
+    if lp.is_file() and not lp.is_symlink() and lp.stat().st_size > 0:
         await call.message.answer_document(FSInputFile(str(lp), filename=f"bot_{bid}.log"))
         await call.answer()
     else:
@@ -3723,30 +3924,52 @@ async def cb_addfile(call: types.CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("getf:"))
 async def cb_getf(call: types.CallbackQuery):
-    _, bid_s, idx_s = call.data.split(":")
-    bid, idx = int(bid_s), int(idx_s)
+    try:
+        _, bid_s, idx_s = call.data.split(":", 2)
+        bid, idx = int(bid_s), int(idx_s)
+    except (AttributeError, ValueError):
+        return await call.answer("Некорректный файл.", show_alert=True)
+    if not bot_access_allowed(call.from_user.id, get_bot(bid)):
+        return await call.answer("❌ Нет доступа", show_alert=True)
     files = list_bot_files(bid)
-    if idx < len(files):
-        fp = BOTS_DIR / f"bot_{bid}" / files[idx][0]
-        if fp.exists():
+    if 0 <= idx < len(files):
+        bot_dir = BOTS_DIR / f"bot_{bid}"
+        fp = bot_dir / files[idx][0]
+        try:
+            fp.resolve().relative_to(bot_dir.resolve())
+        except ValueError:
+            return await call.answer("Небезопасный путь к файлу.", show_alert=True)
+        if fp.is_file() and not fp.is_symlink():
             await call.message.answer_document(FSInputFile(str(fp)))
-    await call.answer()
+            return await call.answer()
+    await call.answer("Файл не найден.", show_alert=True)
 
 
 @dp.callback_query(F.data.startswith("delf:"))
 async def cb_delf(call: types.CallbackQuery):
-    _, bid_s, idx_s = call.data.split(":")
-    bid, idx = int(bid_s), int(idx_s)
+    try:
+        _, bid_s, idx_s = call.data.split(":", 2)
+        bid, idx = int(bid_s), int(idx_s)
+    except (AttributeError, ValueError):
+        return await call.answer("Некорректный файл.", show_alert=True)
+    if not bot_access_allowed(call.from_user.id, get_bot(bid)):
+        return await call.answer("❌ Нет доступа", show_alert=True)
     files = list_bot_files(bid)
-    if idx < len(files):
-        fp = BOTS_DIR / f"bot_{bid}" / files[idx][0]
-        if fp.exists():
-            fp.unlink()
+    if 0 <= idx < len(files):
+        bot_dir = BOTS_DIR / f"bot_{bid}"
+        fp = bot_dir / files[idx][0]
+        try:
+            fp.resolve().relative_to(bot_dir.resolve())
+        except ValueError:
+            return await call.answer("Небезопасный путь к файлу.", show_alert=True)
+        if not fp.is_file() or fp.is_symlink():
+            return await call.answer("Файл не найден.", show_alert=True)
+        fp.unlink()
         await archive_bot_files(bid)
         await call.answer("🗑 Удалено и новая версия сохранена в Telegram-хранилище")
         await cb_files(call, None)
     else:
-        await call.answer("Не найдено", show_alert=True)
+        await call.answer("Файл не найден.", show_alert=True)
 
 
 @dp.callback_query(F.data.startswith("del:"))
@@ -4425,7 +4648,8 @@ async def cb_approve(call: types.CallbackQuery):
         return await call.answer("Уже обработано", show_alert=True)
     if req[4] not in PLANS:
         return await call.answer("Неизвестный тариф в заявке", show_alert=True)
-    approve_payment(rid)
+    if not approve_payment(rid):
+        return await call.answer("Заявка уже обработана.", show_alert=True)
     mode = (req[8] if len(req) > 8 and req[8] else "extend")
     res = add_subscription(req[1], req[4], mode=mode)
     await call.message.edit_text(
@@ -4444,7 +4668,8 @@ async def cb_reject(call: types.CallbackQuery):
     req = get_payment_request(rid)
     if not req or req[5] != "pending":
         return await call.answer("Уже обработано", show_alert=True)
-    reject_payment(rid)
+    if not reject_payment(rid):
+        return await call.answer("Заявка уже обработана.", show_alert=True)
     await call.message.edit_text(
         f"❌ Заявка #{rid} отклонена",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
@@ -5017,10 +5242,12 @@ async def cb_restart_all(call: types.CallbackQuery):
 # ═══════════════════════════════════════════════════════════════
 
 async def main():
-    db_existed_before = DB_PATH.exists()
-    init_db()
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN не задан. Добавьте его в Variables/Environment.")
+    if OWNER_ID <= 0:
+        raise RuntimeError("OWNER_ID не задан или некорректен. Укажите числовой Telegram ID владельца.")
+    db_existed_before = DB_PATH.exists()
+    init_db()
     if not SYNC_SECRET:
         logger.warning("SYNC_SECRET не задан — автоматическая выдача через кассира отключена.")
     acquire_instance_lock()

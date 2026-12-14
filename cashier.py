@@ -33,14 +33,22 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from groq import AsyncGroq
 from PIL import Image, ImageOps, ImageDraw, UnidentifiedImageError
+from dotenv import load_dotenv
+
+load_dotenv(override=False)
 
 # ═══════════════════════════════════════════════════════════════
 # 🔧 КОНФИГУРАЦИЯ
 # ═══════════════════════════════════════════════════════════════
 
 CASHIER_TOKEN = os.environ.get("CASHIER_TOKEN", "").strip()
-OWNER_ID = int(os.environ.get("OWNER_ID", "8269807543"))
-OWNER_USERNAME = os.environ.get("OWNER_USERNAME", "ivan_unreal").lstrip("@")
+try:
+    OWNER_ID = int(os.environ.get("OWNER_ID", "") or "0")
+except ValueError:
+    OWNER_ID = 0
+OWNER_USERNAME = os.environ.get("OWNER_USERNAME", "").strip().lstrip("@")
+OWNER_TARGET = f"@{OWNER_USERNAME}" if OWNER_USERNAME else f"Telegram ID {OWNER_ID}"
+OWNER_TARGET_HTML = html.escape(OWNER_TARGET)
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 VISION_MODEL = os.environ.get("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
 SYNC_CHANNEL_ID = int(os.environ.get("SYNC_CHANNEL_ID", "0"))
@@ -820,11 +828,11 @@ async def tz_selected(call: types.CallbackQuery, state: FSMContext):
     await state.set_state(CashierStates.waiting_payment)
     await send_examples(call.from_user.id)
     cfg = PLANS.get(plan) or PAID_SERVICE_PLANS.get(plan)
-    gift_url = f"https://t.me/{OWNER_USERNAME}"
+    gift_url = f"https://t.me/{OWNER_USERNAME}" if OWNER_USERNAME else f"tg://user?id={OWNER_ID}"
     await call.message.edit_text(
         f"🌍 <b>{tz['name']}</b>\n\n"
         f"🎁 <b>Шаг 2 из 3 — подтверждение подарка</b>\n\n"
-        f"Отправь владельцу <b>@{OWNER_USERNAME}</b> подарок стоимостью <b>{cfg['stars']}⭐</b>.\n"
+        f"Отправь владельцу <b>{OWNER_TARGET_HTML}</b> подарок стоимостью <b>{cfg['stars']}⭐</b>.\n"
         "После отправки нажми кнопку ниже и пришли скрин успешной отправки.\n\n"
         "⚠️ Один и тот же скрин нельзя использовать дважды.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
@@ -860,7 +868,7 @@ async def payment_photo(message: types.Message, state: FSMContext):
     await state.set_state(CashierStates.waiting_profile)
     await message.answer(
         "✅ Первый скрин получен.\n\n"
-        f"👤 <b>Шаг 3 из 3</b>\nТеперь отправь второй скрин — профиль получателя <b>@{OWNER_USERNAME}</b>.",
+        f"👤 <b>Шаг 3 из 3</b>\nТеперь отправь второй скрин — профиль получателя <b>{OWNER_TARGET_HTML}</b>.",
         parse_mode="HTML")
 
 
@@ -988,7 +996,7 @@ async def need_payment_photo(message: types.Message, state: FSMContext):
 
 @dp.message(CashierStates.waiting_profile)
 async def need_profile_photo(message: types.Message, state: FSMContext):
-    await message.answer(f"👤 Отправь второй скрин профиля получателя @{OWNER_USERNAME} как фото.")
+    await message.answer(f"👤 Отправь второй скрин профиля получателя {OWNER_TARGET_HTML} как фото.")
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -1064,13 +1072,13 @@ async def analyze_two_images(img1, img2, plan_id, tz_offset, tz_name):
     prompt = f"""
 Ты проверяешь оплату подарком Telegram владельцу. Есть ДВА скриншота пользователя.
 СКРИН 1 — чек/экран оплаты. СКРИН 2 — профиль/экран получателя.
-Владелец платежа: @{OWNER_USERNAME}. Покупается: {what}. Тариф: {plan['name']}, минимум {plan['stars']} Stars.
+Получатель платежа: {OWNER_TARGET}. Покупается: {what}. Тариф: {plan['name']}, минимум {plan['stars']} Stars.
 Текущее локальное время покупателя: {now_s}. Часовой пояс: {tz_name}.
 Допуск по времени: не более {tolerance} минут.
 
 ПРАВИЛА ПРОВЕРКИ:
-1. На первом скрине должна быть успешная отправка ПОДАРКА, номинал не меньше {plan['stars']} Stars, получатель @{OWNER_USERNAME} и время.
-2. На втором скрине должен быть виден получатель: username/имя/аватар должны согласовываться с @{OWNER_USERNAME}.
+1. На первом скрине должна быть успешная отправка ПОДАРКА, номинал не меньше {plan['stars']} Stars, получатель {OWNER_TARGET} и время.
+2. На втором скрине должен быть виден получатель: username/имя/аватар должны согласовываться с {OWNER_TARGET}.
 3. Если приложен ЭТАЛОН, сравнивай с ним: он только ориентир, НЕ доказательство оплаты.
 4. Время операции на чеке сравнивай с {now_s}. Разница больше {tolerance} минут — отклоняй. Время не видно или неоднозначно — ручная проверка, не подтверждай автоматически.
 5. Сумму бери только с чека пользователя, не из эталона.
@@ -1266,7 +1274,7 @@ async def admin_callbacks(call: types.CallbackQuery, state: FSMContext):
             f"ИИ: {'подключён' if groq_client else 'нет ключа'} ({VISION_MODEL})\n"
             f"Кулдаун после оплаты: {COOLDOWN_SECONDS // 60} мин\n"
             f"Доп. услуги: {'включены' if ENABLE_SERVICES else 'выключены'}\n"
-            f"Владелец: @{OWNER_USERNAME}\n"
+            f"Владелец: {OWNER_TARGET_HTML}\n"
             f"Тарифов: {len(PLANS)}", parse_mode="HTML")
     if action == "adm_diag":
         return await call.message.answer(await build_diagnostics(), parse_mode="HTML")
@@ -1297,7 +1305,11 @@ async def build_diagnostics():
             lines.append(f"✅ Канал: {html.escape(chat.title or str(SYNC_CHANNEL_ID))}")
         except Exception as e:
             lines.append(f"❌ Канал недоступен: {html.escape(str(e)[:120])} — добавь кассира в канал")
-    lines.append(f"{'✅' if groq_client else '❌'} GROQ_API_KEY {'есть' if groq_client else 'НЕ задан'} · модель <code>{VISION_MODEL}</code>")
+    lines.append(f"{'✅' if groq_client else '❌'} GROQ_API_KEY {'есть' if groq_client else 'НЕ задан'} · модель <code>{html.escape(VISION_MODEL)}</code>")
+    if OWNER_USERNAME:
+        lines.append(f"✅ Профиль получателя: <code>{html.escape(OWNER_TARGET)}</code>")
+    else:
+        lines.append("⚠️ OWNER_USERNAME не задан: проверь, что ссылка по Telegram ID открывает нужный профиль; сверка получателя ИИ будет менее точной.")
     lines.append(f"{'✅' if has_ref('payment') else '⚠️'} Эталон чека {'есть' if has_ref('payment') else 'нет (не критично)'}")
     lines.append(f"{'✅' if has_ref('profile') else '⚠️'} Эталон профиля {'есть' if has_ref('profile') else 'нет (не критично)'}")
     lines.append("\n<b>Тарифы кассира</b> (должны совпадать с BotHost):")
@@ -1380,6 +1392,8 @@ async def stray_text(message: types.Message, state: FSMContext):
 async def main():
     if not CASHIER_TOKEN:
         raise RuntimeError("CASHIER_TOKEN не задан")
+    if OWNER_ID <= 0:
+        raise RuntimeError("OWNER_ID не задан или некорректен. Укажите числовой Telegram ID владельца.")
     problems = []
     if not SYNC_CHANNEL_ID:
         problems.append("SYNC_CHANNEL_ID")
