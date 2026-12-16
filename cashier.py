@@ -49,7 +49,7 @@ except ValueError:
 OWNER_USERNAME = os.environ.get("OWNER_USERNAME", "").strip().lstrip("@")
 OWNER_TARGET = f"@{OWNER_USERNAME}" if OWNER_USERNAME else f"Telegram ID {OWNER_ID}"
 OWNER_TARGET_HTML = html.escape(OWNER_TARGET)
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+GROQ_API_KEY = os.environ.get("CASHIER_GROQ_API_KEY", "").strip() or os.environ.get("GROQ_API_KEY", "").strip()
 VISION_MODEL = os.environ.get("GROQ_VISION_MODEL", "qwen/qwen3.8-27b")
 SYNC_CHANNEL_ID = int(os.environ.get("SYNC_CHANNEL_ID", "0"))
 SYNC_SECRET = os.environ.get("SYNC_SECRET", "").strip()
