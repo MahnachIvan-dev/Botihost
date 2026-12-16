@@ -1,0 +1,12 @@
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+WORKDIR /workspace
+
+# User project files are bind-mounted at /workspace at runtime.
+# Do not COPY BotHost source, secrets, database, or other users' projects here.
+CMD ["python", "--version"]
