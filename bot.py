@@ -136,6 +136,23 @@ INTERNAL_CASHIER = INTERNAL_CASHIER_MODE  # для обратной совмес
 BOTHOST_VERSION = "9.9"
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
+# User projects run in separate Docker containers by default. "process" is an
+# explicit, unsafe compatibility mode and must never be used for untrusted code.
+BOT_RUNTIME = os.environ.get("BOT_RUNTIME", "docker").strip().lower()
+BOT_DOCKER_IMAGE = os.environ.get("BOT_DOCKER_IMAGE", "bothost-userbot:py312").strip()
+BOT_DOCKER_NETWORK = os.environ.get("BOT_DOCKER_NETWORK", "bridge").strip()
+BOT_CONTAINER_MEMORY = os.environ.get("BOT_CONTAINER_MEMORY", "256m").strip()
+try:
+    BOT_CONTAINER_CPUS = max(0.1, min(4.0, float(os.environ.get("BOT_CONTAINER_CPUS", "0.5"))))
+except ValueError:
+    BOT_CONTAINER_CPUS = 0.5
+try:
+    BOT_CONTAINER_PIDS = max(32, min(1024, int(os.environ.get("BOT_CONTAINER_PIDS", "128"))))
+except ValueError:
+    BOT_CONTAINER_PIDS = 128
+# When BotHost itself runs in a container, this must be the matching absolute
+# data-directory path as seen by the Docker daemon on the host machine.
+BOT_DATA_HOST_PATH = os.environ.get("BOT_DATA_HOST_PATH", "").strip()
 BOTS_DIR = DATA_DIR / "bots"
 DB_PATH = DATA_DIR / "bot.db"
 
@@ -242,6 +259,73 @@ bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 running_bots: Dict[int, subprocess.Popen] = {}
 start_locks: Dict[int, asyncio.Lock] = {}
+
+_DOCKER_IMAGE_READY = False
+
+def docker_container_name(bot_id: int) -> str:
+    return f"bothost-userbot-{int(bot_id)}"
+
+def docker_project_source(bot_dir: Path) -> str:
+    root = Path(BOT_DATA_HOST_PATH).expanduser() if BOT_DATA_HOST_PATH else DATA_DIR
+    return str((root.resolve() / "bots" / bot_dir.name))
+
+def ensure_docker_runtime_image():
+    """Fail closed: never fall back to host-process execution if Docker is unavailable."""
+    global _DOCKER_IMAGE_READY
+    if BOT_RUNTIME != "docker":
+        if BOT_RUNTIME == "process":
+            logger.warning("⚠️ BOT_RUNTIME=process: пользовательские боты НЕ изолированы от файлов хоста.")
+            return True
+        raise RuntimeError("BOT_RUNTIME должен быть docker или process.")
+    if _DOCKER_IMAGE_READY:
+        return True
+    docker = shutil.which("docker")
+    if not docker:
+        raise RuntimeError("Docker CLI не найден. Установи Docker Desktop/Engine и добавь docker в PATH.")
+    info = subprocess.run([docker, "info"], capture_output=True, text=True, timeout=20)
+    if info.returncode:
+        raise RuntimeError("Docker Engine недоступен. Запусти Docker Desktop/Engine и проверь доступ к Docker daemon.")
+    inspect = subprocess.run([docker, "image", "inspect", BOT_DOCKER_IMAGE], capture_output=True, text=True, timeout=20)
+    if inspect.returncode:
+        repo_dir = Path(__file__).resolve().parent
+        dockerfile = repo_dir / "Dockerfile.bot-runtime"
+        if not dockerfile.is_file():
+            raise RuntimeError("В репозитории отсутствует Dockerfile.bot-runtime.")
+        build = subprocess.run(
+            [docker, "build", "-f", str(dockerfile), "-t", BOT_DOCKER_IMAGE, str(repo_dir)],
+            capture_output=True, text=True, timeout=600
+        )
+        if build.returncode:
+            raise RuntimeError("Не удалось собрать runtime-образ Docker: " + (build.stderr or build.stdout)[-1800:])
+    _DOCKER_IMAGE_READY = True
+    logger.info("🛡 Docker runtime готов: %s", BOT_DOCKER_IMAGE)
+    return True
+
+def docker_run_command(bot_id: int, bot_dir: Path, env: dict) -> list:
+    source = docker_project_source(bot_dir)
+    if not Path(source).is_absolute():
+        raise RuntimeError("Путь BOT_DATA_HOST_PATH должен разрешаться в абсолютный путь.")
+    args = [
+        shutil.which("docker") or "docker", "run", "--rm", "--init",
+        "--name", docker_container_name(bot_id),
+        "--network", BOT_DOCKER_NETWORK,
+        "--memory", BOT_CONTAINER_MEMORY,
+        "--memory-swap", BOT_CONTAINER_MEMORY,
+        "--cpus", str(BOT_CONTAINER_CPUS),
+        "--pids-limit", str(BOT_CONTAINER_PIDS),
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges:true",
+        "--read-only",
+        "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=128m",
+        "--mount", f"type=bind,source={source},target=/workspace",
+        "--workdir", "/workspace",
+        "--env", "HOME=/tmp",
+    ]
+    for key, value in env.items():
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(key)):
+            args.extend(["--env", f"{key}={value}"])
+    args.extend([BOT_DOCKER_IMAGE, "python", "-u", "wrapper.py"])
+    return args
 MAX_PARALLEL_STARTS = max(1, min(4, int(os.environ.get("MAX_PARALLEL_STARTS", "1"))))
 start_semaphore = asyncio.Semaphore(MAX_PARALLEL_STARTS)
 archive_semaphore = asyncio.Semaphore(1)
@@ -1401,8 +1485,21 @@ async def start_user_bot(bot_id):
             env["PYTHONUNBUFFERED"] = "1"
             lf = open(log_file, "a", encoding="utf-8")
             try:
-                proc = subprocess.Popen([sys.executable, "-u", "wrapper.py"], cwd=str(bot_dir), env=env,
-                                        stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+                if BOT_RUNTIME == "docker":
+                    await asyncio.to_thread(ensure_docker_runtime_image)
+                    docker = shutil.which("docker") or "docker"
+                    # Remove an orphan left behind if BotHost itself was restarted unexpectedly.
+                    subprocess.run([docker, "rm", "-f", docker_container_name(bot_id)],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+                    command = docker_run_command(bot_id, bot_dir, env)
+                    proc = subprocess.Popen(command, cwd=str(Path(__file__).resolve().parent),
+                                            stdout=lf, stderr=subprocess.STDOUT)
+                elif BOT_RUNTIME == "process":
+                    proc = subprocess.Popen([sys.executable, "-u", "wrapper.py"], cwd=str(bot_dir), env=env,
+                                            stdout=lf, stderr=subprocess.STDOUT,
+                                            start_new_session=(os.name == "posix"))
+                else:
+                    raise RuntimeError("Неизвестный BOT_RUNTIME. Используй docker.")
             finally:
                 # The child process owns its redirected descriptor; don't leak one FD per launch.
                 lf.close()
@@ -1424,17 +1521,36 @@ async def stop_user_bot(bot_id):
     lock = start_locks.setdefault(bot_id, asyncio.Lock())
     async with lock:
         proc = running_bots.pop(bot_id, None)
+        if BOT_RUNTIME == "docker":
+            docker = shutil.which("docker") or "docker"
+            try:
+                await asyncio.to_thread(
+                    subprocess.run, [docker, "stop", "--time", "5", docker_container_name(bot_id)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12, check=False
+                )
+            except Exception as exc:
+                logger.warning("Docker stop для бота #%s: %s", bot_id, exc)
+                try:
+                    await asyncio.to_thread(
+                        subprocess.run, [docker, "kill", docker_container_name(bot_id)],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, check=False
+                    )
+                except Exception:
+                    pass
         if proc:
             try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                await asyncio.to_thread(proc.wait, timeout=3)
+                if BOT_RUNTIME == "process" and os.name == "posix":
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                else:
+                    proc.terminate()
+                await asyncio.to_thread(proc.wait, timeout=5)
             except Exception:
                 try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    proc.kill()
                 except Exception:
                     pass
                 try:
-                    await asyncio.to_thread(proc.wait, timeout=2)
+                    await asyncio.to_thread(proc.wait, timeout=3)
                 except Exception:
                     pass
         try:
