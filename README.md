@@ -36,7 +36,7 @@ Telegram-хостинг Python-ботов + AI Cashier с дополнитель
 
 Подробный деплой: `DEPLOYMENT.md`.
 
-Для Railway с BotHost и кассиром в одном сервисе используйте корневой `Dockerfile` и `railway.json`. Настройки переменных окружения и Volume описаны в `DEPLOYMENT.md`.
+Для Railway с BotHost и кассиром в одном сервисе используйте корневой `Dockerfile` и `railway.json`. Пользовательские боты по умолчанию запускаются через отдельные Docker-контейнеры; требуется доступный Docker Engine на хосте BotHost. Для локального Windows установи Docker Desktop (WSL 2). Настройки изоляции и ограничения описаны в `DEPLOYMENT.md`.
 
 ## Локальная разработка
 
