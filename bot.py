@@ -103,7 +103,7 @@ try:
 except ValueError:
     OWNER_ID = 0
 OWNER_USERNAME = os.environ.get("OWNER_USERNAME", "").strip().lstrip("@")
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
+GROQ_API_KEY = os.environ.get("BOT_GROQ_API_KEY", "").strip() or os.environ.get("GROQ_API_KEY", "").strip()
 
 VERIFIER_BOT_USERNAME = os.environ.get("VERIFIER_BOT", "BotHostoplatiBot").lstrip("@")
 # ID закрытого канала, где сидят оба бота (начинается с -100)
@@ -1477,7 +1477,7 @@ async def start_user_bot(bot_id):
             # In Docker mode only explicitly configured per-bot variables are passed.
             env = {} if BOT_RUNTIME == "docker" else os.environ.copy()
             for key in list(env):
-                if key.startswith("RAILWAY_") or key in {"BOT_TOKEN", "CASHIER_TOKEN", "GROQ_API_KEY", "SYNC_CHANNEL_ID", "SYNC_SECRET",
+                if key.startswith("RAILWAY_") or key in {"BOT_TOKEN", "CASHIER_TOKEN", "GROQ_API_KEY", "BOT_GROQ_API_KEY", "CASHIER_GROQ_API_KEY", "SYNC_CHANNEL_ID", "SYNC_SECRET",
                                                          "OWNER_ID", "OWNER_USERNAME", "VERIFIER_BOT", "DATABASE_URL", "DATA_DIR",
                                                          "BOTHOST_USER_ENV", "BOTHOST_BOT_TOKEN"}:
                     env.pop(key, None)
