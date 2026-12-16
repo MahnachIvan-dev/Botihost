@@ -1471,7 +1471,9 @@ async def start_user_bot(bot_id):
             log_file = bot_dir / "bot.log"
             with open(log_file, "a", encoding="utf-8") as f:
                 f.write(f"\n[{datetime.now().strftime('%d.%m %H:%M:%S')}] === ЗАПУСК БОТА #{bot_id} ===\n")
-            env = os.environ.copy()
+            # Never forward BotHost's host environment into customer containers.
+            # In Docker mode only explicitly configured per-bot variables are passed.
+            env = {} if BOT_RUNTIME == "docker" else os.environ.copy()
             for key in list(env):
                 if key.startswith("RAILWAY_") or key in {"BOT_TOKEN", "CASHIER_TOKEN", "GROQ_API_KEY", "SYNC_CHANNEL_ID", "SYNC_SECRET",
                                                          "OWNER_ID", "OWNER_USERNAME", "VERIFIER_BOT", "DATABASE_URL", "DATA_DIR",
