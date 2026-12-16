@@ -64,15 +64,38 @@
 - Установите в Railway одну реплику. Не запускайте `cashier.py` отдельно при `INTERNAL_CASHIER=on`.
 - Если сборка всё ещё падает, откройте полный Build Logs: сводка `Deployment failed during the build process` не содержит самой ошибки.
 
-## Ограничения и изоляция
+## Изоляция пользовательских ботов через Docker
 
-Лимиты снижают риск перегрузки, но не гарантируют отсутствие OOM: пользовательские процессы могут суммарно потреблять больше RAM, чем выделено сервису.
+Пользовательские боты по умолчанию запускаются в отдельных Docker-контейнерах (BOT_RUNTIME=docker), а не как процессы рядом с BotHost. Для каждого бота используется отдельный контейнер с именем bothost-userbot-ID.
 
-**Пользовательский Python-код сейчас не является sandbox.** Он запускается отдельным процессом и `.venv`, но в том же контейнере и с тем же системным пользователем, что и BotHost. Виртуальное окружение разделяет пакеты, а не права доступа: код нельзя считать изолированным от файлов и данных сервиса. Не размещайте недоверенные проекты и не продавайте публичный multi-tenant хостинг, пока не добавлена отдельная изоляция (контейнер/UID на проект, лимиты CPU/RAM/PID, ограничение сети и read-only доступ к данным хоста).
+Контейнер получает только bind-mount каталога своего проекта в /workspace; каталог базы BotHost, соседние проекты, домашняя папка компьютера и Docker socket внутрь контейнера не передаются. Корневая файловая система контейнера read-only, /tmp — отдельный ограниченный tmpfs. Снимаются Linux capabilities, включается no-new-privileges, задаются лимиты памяти, CPU и числа процессов. Токены и переменные BotHost не передаются; в контейнер попадают только переменные конкретного пользовательского бота.
 
-Перед публичным запуском также отзови и замени любые токены/API-ключи, которые когда-либо попадали в Git-коммиты. Используй Railway Variables для production и не помещай реальные секреты в `.env.example`.
+**Обязательное требование:** Docker Engine должен быть установлен и запущен на той машине, где работает BotHost, а команда docker должна быть доступна в PATH. BotHost автоматически соберёт образ из Dockerfile.bot-runtime при первом запуске пользовательского бота. Если Docker недоступен, запуск завершится ошибкой — небезопасного автоматического запуска на хосте нет.
 
+### Локальный Windows
 
+1. Установи Docker Desktop и включи WSL 2 backend.
+2. Запусти Docker Desktop и дождись статуса Engine running.
+3. Проверь в PowerShell: docker version и docker info.
+4. В .env укажи BOT_RUNTIME=docker и DATA_DIR=./data.
+5. Запусти BotHost обычным способом. Первый запуск пользовательского бота соберёт runtime-образ.
+
+### Linux VPS
+
+Установи и запусти Docker Engine на VPS. Пользователь, от имени которого работает BotHost, должен иметь право обращаться к Docker daemon. Учти: доступ к Docker daemon практически равен root-доступу к VPS, поэтому BotHost и его административный аккаунт должны быть защищены. Не монтируй /var/run/docker.sock внутрь пользовательских контейнеров.
+
+### Docker-параметры
+
+- BOT_DOCKER_IMAGE=bothost-userbot:py312 — имя runtime-образа.
+- BOT_DOCKER_NETWORK=bridge — сеть контейнера. Telegram-ботам нужен исходящий доступ в интернет. Стандартная bridge-сеть не является фильтром исходящего трафика.
+- BOT_CONTAINER_MEMORY=256m — лимит RAM одного бота.
+- BOT_CONTAINER_CPUS=0.5 — лимит CPU одного бота.
+- BOT_CONTAINER_PIDS=128 — максимум процессов/потоков.
+- BOT_DATA_HOST_PATH — только если BotHost работает внутри контейнера, а Docker daemon находится на хосте. Это абсолютный путь к тому же каталогу данных, видимый Docker daemon; его нужно правильно смонтировать. Для обычного запуска BotHost непосредственно на Windows/Linux оставь пустым.
+
+Docker isolation reduces access to host files, but it is not a perfect security boundary against kernel/Docker vulnerabilities or unsafe daemon configuration. Do not mount the host filesystem, secrets, Docker socket, or other users' data into user containers. For a public multi-tenant service, consider dedicated VMs or stronger sandboxing (for example gVisor/Firecracker), egress filtering, image scanning, and security monitoring.
+
+Лимиты снижают риск перегрузки, но не гарантируют отсутствие OOM: учитывай суммарные лимиты всех одновременно работающих контейнеров. Не используй BOT_RUNTIME=process для недоверенных проектов: этот режим запускает код напрямую на хосте и оставлен только для отладки старых установок.
 ## Интеграция с ботом заказов (скриншоты через кассира)
 
 Для заявок формата `/payment_request UID PLAN ORDER_NUMBER` с дополнительной строкой
