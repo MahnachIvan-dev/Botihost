@@ -140,7 +140,9 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 # explicit, unsafe compatibility mode and must never be used for untrusted code.
 BOT_RUNTIME = os.environ.get("BOT_RUNTIME", "docker").strip().lower()
 BOT_DOCKER_IMAGE = os.environ.get("BOT_DOCKER_IMAGE", "bothost-userbot:py312").strip()
-BOT_DOCKER_NETWORK = os.environ.get("BOT_DOCKER_NETWORK", "bridge").strip()
+_requested_docker_network = os.environ.get("BOT_DOCKER_NETWORK", "bridge").strip().lower()
+# Never allow host networking for customer code.
+BOT_DOCKER_NETWORK = _requested_docker_network if _requested_docker_network in {"bridge", "none"} else "bridge"
 BOT_CONTAINER_MEMORY = os.environ.get("BOT_CONTAINER_MEMORY", "256m").strip()
 try:
     BOT_CONTAINER_CPUS = max(0.1, min(4.0, float(os.environ.get("BOT_CONTAINER_CPUS", "0.5"))))
