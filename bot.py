@@ -3175,7 +3175,7 @@ async def handle_files(message: types.Message, state: FSMContext):
     # Архивы BotHost содержат BOT_ID в подписи; без него обычная загрузка проекта не меняется.
     if ext == "zip" and curr is None:
         caption = message.caption or ""
-        match = re.search(r"(?m)^BOT_ID\\s*=\\s*<?(\\d+)>?\\s*$", caption)
+        match = re.search(r"(?m)^BOT_ID\s*=\s*<?(\d+)>?\s*$", caption)
         if match:
             target_bid = int(match.group(1))
             target_bot = get_bot(target_bid)
