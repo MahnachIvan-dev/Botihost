@@ -2144,7 +2144,7 @@ def renew_kb(kind):
             for pid, p in plans_of_kind(kind)]
     if kind == "bot" and plans_of_kind("host"):
         rows.append([InlineKeyboardButton(text="🚀 Хостинг без лимита — ботов сколько угодно", callback_data="buykind:host")])
-    rows.append([InlineKeyboardButton(text="📦 Моя подписка", callback_data="myslots")])
+    rows.append([InlineKeyboardButton(text="🟡 📦 Моя подписка", callback_data="myslots")])
     rows.append([InlineKeyboardButton(text="« Главное меню", callback_data="back_main")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -2164,16 +2164,16 @@ def main_menu_kb(uid):
     if urgent:
         buttons.append([InlineKeyboardButton(text="⚠️ Продлить подписку", callback_data="myslots")])
     buttons += [
-        [InlineKeyboardButton(text="📊 Обзор", callback_data="overview")],
-        [InlineKeyboardButton(text="➕ Новый бот", callback_data="upload")],
-        [InlineKeyboardButton(text="🤖 Мои проекты", callback_data="mybots"),
+        [InlineKeyboardButton(text="🟦 📊 Обзор", callback_data="overview")],
+        [InlineKeyboardButton(text="🟢 ➕ Новый бот", callback_data="upload")],
+        [InlineKeyboardButton(text="🟣 🤖 Мои проекты", callback_data="mybots"),
          InlineKeyboardButton(text="📦 Моя подписка", callback_data="myslots")],
-        [InlineKeyboardButton(text="💳 Тарифы", callback_data="buy"),
-         InlineKeyboardButton(text="🎁 Промокод", callback_data="promo_enter")],
-        [InlineKeyboardButton(text="ℹ️ Как это работает", callback_data="help")],
+        [InlineKeyboardButton(text="🟠 💳 Тарифы", callback_data="buy"),
+         InlineKeyboardButton(text="🟩 🎁 Промокод", callback_data="promo_enter")],
+        [InlineKeyboardButton(text="🔵 ℹ️ Как это работает", callback_data="help")],
     ]
     if is_admin(uid):
-        buttons.append([InlineKeyboardButton(text="🛠 Администрирование", callback_data="admin")])
+        buttons.append([InlineKeyboardButton(text="🔴 🛠 Администрирование", callback_data="admin")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
