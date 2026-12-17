@@ -30,10 +30,33 @@ from aiogram.filters import CommandStart, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton as _InlineKeyboardButton
 from groq import AsyncGroq
 from PIL import Image, ImageOps, ImageDraw, UnidentifiedImageError
 from dotenv import load_dotenv
+
+
+# Telegram Bot API 9.4+: native inline-button backgrounds (blue/green/red).
+# The button itself is styled; no fake colored-square emoji markers are needed.
+def InlineKeyboardButton(*, text, style=None, **kwargs):
+    if style is None:
+        callback = str(kwargs.get("callback_data", "")).lower()
+        label = str(text).lower()
+        danger_tokens = ("del:", "delete", "stop:", "reject:", "review_no:", "ban", "freeze:", "cancel",
+                         "remove", "revoke", "clear", "unpaid", "adm_promo_del")
+        danger_words = ("удалить", "отклонить", "отмена", "отозвать", "заморозить", "очистить", "стоп", "❌")
+        success_tokens = ("start:", "upload", "approve:", "review_ok:", "pay_done:", "service_start:",
+                          "gift_sent", "adm_grant", "adm_sub_add:", "unfreeze:")
+        success_words = ("одобрить", "запуск", "загрузить", "оплатить", "подтвердить", "отправить",
+                         "создать", "выдать", "продлить", "разморозить", "сохранить")
+        if any(token in callback for token in danger_tokens) or any(word in label for word in danger_words):
+            style = "danger"
+        elif any(token in callback for token in success_tokens) or any(word in label for word in success_words):
+            style = "success"
+        else:
+            style = "primary"
+    return _colored_inline_button(text=text, style=style, **kwargs)
+
 
 load_dotenv(override=False)
 
@@ -576,7 +599,7 @@ async def sync_channel_post(message: types.Message):
                 return
             p = PLANS[plan]
             kb = InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text=f"💳 Оплатить заказ #{order_id} · {p['stars']}⭐",
+                colored_inline_button(text=f"💳 Оплатить заказ #{order_id} · {p['stars']}⭐",
                                      callback_data=f"plan:{plan}")
             ]])
             try:
@@ -610,7 +633,7 @@ async def sync_channel_post(message: types.Message):
             log.warning("payment_request: неверная подпись для %s", uid)
             return
         p = PLANS[plan]
-        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+        kb = InlineKeyboardMarkup(inline_keyboard=[[colored_inline_button(
             text=f"💳 Оплатить {p['emoji']} {p['name']} · {p['stars']}⭐", callback_data=f"plan:{plan}")]])
         try:
             await bot.send_message(
@@ -655,7 +678,7 @@ async def sync_channel_post(message: types.Message):
     service_requests[request_id] = {"uid": uid, "service_key": service_key, "uses": uses, "stars": stars,
                                     "status": "pending", "created_at": datetime.now(timezone.utc).timestamp()}
     save_service_requests()
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+    kb = InlineKeyboardMarkup(inline_keyboard=[[colored_inline_button(
         text=f"💳 Купить за {stars}⭐", callback_data=f"service_start:{request_id}:{service_key}")]])
     try:
         await bot.send_message(
@@ -676,7 +699,7 @@ def plans_kb(kind=None):
     for pid, p in PLANS.items():
         if kind and p["kind"] != kind:
             continue
-        rows.append([InlineKeyboardButton(text=f"{p['emoji']} {p['name']} · {p['stars']}⭐", callback_data=f"plan:{pid}")])
+        rows.append([colored_inline_button(text=f"{p['emoji']} {p['name']} · {p['stars']}⭐", callback_data=f"plan:{pid}")])
     return rows
 
 
@@ -693,9 +716,9 @@ async def start_cmd(message: types.Message, state: FSMContext):
             parse_mode="HTML")
     if not plan:
         await state.set_state(CashierStates.choose_plan)
-        kb = [[InlineKeyboardButton(text="🧩 Слот на 1 бота", callback_data="catalog:bot")],
-              [InlineKeyboardButton(text="🚀 Хостинг без лимита ботов", callback_data="catalog:host")],
-              [InlineKeyboardButton(text="ℹ️ Как проходит проверка", callback_data="info")]]
+        kb = [[colored_inline_button(text="🧩 Слот на 1 бота", callback_data="catalog:bot")],
+              [colored_inline_button(text="🚀 Хостинг без лимита ботов", callback_data="catalog:host")],
+              [colored_inline_button(text="ℹ️ Как проходит проверка", callback_data="info")]]
         return await message.answer(
             "💳 <b>Кассир BotHost</b>\n\n"
             "Выбери тариф — дальше кассир проведёт тебя по шагам.\n"
@@ -712,7 +735,7 @@ async def catalog(call: types.CallbackQuery, state: FSMContext):
     hint = ("Одна подписка = один работающий бот." if kind == "bot"
             else "Ботов сколько угодно, пока активна подписка.")
     kb = plans_kb(kind)
-    kb.append([InlineKeyboardButton(text="« Назад", callback_data="back_plans")])
+    kb.append([colored_inline_button(text="« Назад", callback_data="back_plans")])
     await call.message.edit_text(f"<b>{title}</b>\n{hint}\n\nВыбери срок:",
                                  reply_markup=InlineKeyboardMarkup(inline_keyboard=kb), parse_mode="HTML")
 
@@ -777,7 +800,7 @@ async def begin_plan(message, state, plan, edit=False):
 
 
 async def ask_timezone(message, cfg, edit=False):
-    kb = [[InlineKeyboardButton(text=x["name"], callback_data=f"tz:{k}")] for k, x in TIMEZONES.items()]
+    kb = [[colored_inline_button(text=x["name"], callback_data=f"tz:{k}")] for k, x in TIMEZONES.items()]
     text = (f"💳 <b>{cfg['emoji']} {cfg['name']} · {cfg['stars']}⭐</b>\n\n"
             "🌍 <b>Шаг 1 из 3</b>\nВыбери часовой пояс, чтобы сверить время на чеке.")
     markup = InlineKeyboardMarkup(inline_keyboard=kb)
@@ -798,15 +821,15 @@ async def info(call: types.CallbackQuery):
         "4. ИИ сверяет сумму, получателя, профиль и время.\n"
         "5. Допуск времени настраивает владелец.\n"
         "6. Результат уходит в BotHost через защищённый канал, подписка активируется сама.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="« К тарифам", callback_data="back_plans")]]),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[colored_inline_button(text="« К тарифам", callback_data="back_plans")]]),
         parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "back_plans")
 async def back_plans(call: types.CallbackQuery, state: FSMContext):
     await state.clear()
-    kb = [[InlineKeyboardButton(text="🧩 Слот на 1 бота", callback_data="catalog:bot")],
-          [InlineKeyboardButton(text="🚀 Хостинг без лимита ботов", callback_data="catalog:host")]]
+    kb = [[colored_inline_button(text="🧩 Слот на 1 бота", callback_data="catalog:bot")],
+          [colored_inline_button(text="🚀 Хостинг без лимита ботов", callback_data="catalog:host")]]
     try:
         await call.message.edit_text("💳 <b>Кассир BotHost</b>\n\nВыбери тариф — дальше кассир проведёт тебя по шагам.",
                                      reply_markup=InlineKeyboardMarkup(inline_keyboard=kb), parse_mode="HTML")
@@ -836,9 +859,9 @@ async def tz_selected(call: types.CallbackQuery, state: FSMContext):
         "После отправки нажми кнопку ниже и пришли скрин успешной отправки.\n\n"
         "⚠️ Один и тот же скрин нельзя использовать дважды.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🎁 Открыть профиль владельца", url=gift_url)],
-            [InlineKeyboardButton(text="📸 Я отправил подарок", callback_data="gift_sent")],
-            [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_cashier")]]),
+            [colored_inline_button(text="🎁 Открыть профиль владельца", url=gift_url)],
+            [colored_inline_button(text="📸 Я отправил подарок", callback_data="gift_sent")],
+            [colored_inline_button(text="❌ Отмена", callback_data="cancel_cashier")]]),
         parse_mode="HTML")
 
 
@@ -977,8 +1000,8 @@ async def open_manual_review(message, state, data, plan, payment_b64, profile_b6
     }
     save_manual_reviews()
     kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="✅ Одобрить", callback_data=f"review_ok:{review_id}"),
-        InlineKeyboardButton(text="❌ Отклонить", callback_data=f"review_no:{review_id}")]])
+        colored_inline_button(text="✅ Одобрить", callback_data=f"review_ok:{review_id}"),
+        colored_inline_button(text="❌ Отклонить", callback_data=f"review_no:{review_id}")]])
     cfg = PLANS.get(plan) or PAID_SERVICE_PLANS.get(plan)
     await bot.send_photo(OWNER_ID, message.photo[-1].file_id,
                          caption=f"🔎 <b>Ручная проверка кассира</b>\n👤 ID: <code>{message.from_user.id}</code>\n"
@@ -1240,13 +1263,13 @@ def admin_kb():
     pending = sum(1 for r in manual_reviews.values())
     review_btn = f"🧐 Ручные заявки: {pending}" if pending else "🧐 Ручные заявки"
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"🧾 Эталон чека {p}", callback_data="adm_payment")],
-        [InlineKeyboardButton(text=f"👤 Эталон профиля {pr}", callback_data="adm_profile")],
-        [InlineKeyboardButton(text=f"⏱ Допуск времени: {cfg['time_tolerance_minutes']} мин", callback_data="adm_tolerance")],
-        [InlineKeyboardButton(text=review_btn, callback_data="adm_reviews")],
-        [InlineKeyboardButton(text=f"🔗 Связь с BotHost {sync}", callback_data="adm_diag")],
-        [InlineKeyboardButton(text="📊 Статус кассира", callback_data="adm_status")],
-        [InlineKeyboardButton(text="🗑 Очистить эталоны", callback_data="adm_clear")],
+        [colored_inline_button(text=f"🧾 Эталон чека {p}", callback_data="adm_payment")],
+        [colored_inline_button(text=f"👤 Эталон профиля {pr}", callback_data="adm_profile")],
+        [colored_inline_button(text=f"⏱ Допуск времени: {cfg['time_tolerance_minutes']} мин", callback_data="adm_tolerance")],
+        [colored_inline_button(text=review_btn, callback_data="adm_reviews")],
+        [colored_inline_button(text=f"🔗 Связь с BotHost {sync}", callback_data="adm_diag")],
+        [colored_inline_button(text="📊 Статус кассира", callback_data="adm_status")],
+        [colored_inline_button(text="🗑 Очистить эталоны", callback_data="adm_clear")],
     ])
 
 
