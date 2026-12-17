@@ -3255,7 +3255,7 @@ async def handle_files(message: types.Message, state: FSMContext):
                 bid = project[0]
                 logger.info("📦 Восстановление файлов: проект #%s (%s/%s).", bid, index, len(restored_bots))
                 try:
-                    ok = await asyncio.wait_for(restore_bot_files(bid), timeout=130)
+                    ok = await asyncio.wait_for(restore_bot_files(bid), timeout=220)
                 except asyncio.TimeoutError:
                     logger.exception("⏱ Превышено общее время восстановления файлов проекта #%s.", bid)
                     ok = False
