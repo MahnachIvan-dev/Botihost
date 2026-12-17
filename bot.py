@@ -1369,12 +1369,13 @@ async def archive_bot_files(bot_id: int):
 
 
 async def restore_bot_files(bot_id: int):
-    """Восстанавливает архив без удаления текущего проекта до успешной проверки ZIP."""
+    """Скачивает последний архив проекта из Telegram Storage с таймаутами и диагностикой."""
     bot_dir = BOTS_DIR / f"bot_{bot_id}"
     archives = _db_read(lambda conn: conn.execute(
         "SELECT file_id FROM bot_archives WHERE bot_id=? ORDER BY id DESC LIMIT 1", (bot_id,)
     ).fetchone())
-    if not archives:
+    if not archives or not archives[0]:
+        logger.warning("📭 Для бота #%s нет file_id в bot_archives — Telegram-архив автоматически найти нельзя.", bot_id)
         return False
     file_id = archives[0]
     tmp = DATA_DIR / f"restore_bot_{bot_id}_{uuid.uuid4().hex}.zip"
@@ -1382,23 +1383,24 @@ async def restore_bot_files(bot_id: int):
     backup = BOTS_DIR / f".restore_backup_{bot_id}_{uuid.uuid4().hex}"
     swapped_old = False
     swapped_new = False
+    logger.info("📥 Начинаю скачивание файлов бота #%s из Storage Channel.", bot_id)
     try:
-        info = await bot.get_file(file_id)
+        info = await asyncio.wait_for(bot.get_file(file_id), timeout=30)
         if info.file_size and info.file_size > MAX_TELEGRAM_ARCHIVE_BYTES:
-            raise ValueError("Архив восстановления превышает допустимый размер Telegram.")
-        await bot.download_file(info.file_path, destination=tmp)
-        if tmp.stat().st_size > MAX_TELEGRAM_ARCHIVE_BYTES:
-            raise ValueError("Скачанный архив восстановления превышает лимит.")
+            raise ValueError(f"Архив {info.file_size} байт превышает лимит скачивания 20 МБ.")
+        await asyncio.wait_for(bot.download_file(info.file_path, destination=tmp), timeout=90)
+        downloaded = tmp.stat().st_size
+        logger.info("📥 Архив бота #%s скачан: %.2f МБ.", bot_id, downloaded / (1024 * 1024))
+        if downloaded > MAX_TELEGRAM_ARCHIVE_BYTES:
+            raise ValueError("Скачанный архив восстановления превышает лимит 20 МБ.")
         stage.mkdir(parents=True, exist_ok=False)
         with zipfile.ZipFile(tmp, "r") as z:
-            await asyncio.to_thread(safe_extract_zip, z, stage)
-        # Keep the current log for diagnostics; archive intentionally excludes it.
+            await asyncio.wait_for(asyncio.to_thread(safe_extract_zip, z, stage), timeout=90)
+        if not get_python_files(stage):
+            raise ValueError("В архиве не найдено ни одного Python-файла.")
         old_log = bot_dir / "bot.log"
         if old_log.is_file() and not old_log.is_symlink():
             shutil.copy2(old_log, stage / "bot.log")
-        if not get_python_files(stage):
-            raise ValueError("В архиве не найдено ни одного Python-файла.")
-        # Stop before swapping files so no process keeps executing a replaced script.
         if bot_id in running_bots:
             await stop_user_bot(bot_id)
         if bot_dir.exists():
@@ -1412,12 +1414,12 @@ async def restore_bot_files(bot_id: int):
         if not ep:
             raise ValueError("После восстановления не удалось определить точку входа.")
         write_wrapper(bot_dir, ep)
-        logger.info("♻️ Файлы бота #%s восстановлены из Telegram Storage (точка входа: %s%s)",
-                    bot_id, ep or "не найдена", ", исправлена" if fixed else "")
+        logger.info("♻️ Файлы бота #%s восстановлены из Telegram Storage (точка входа: %s%s).",
+                    bot_id, ep, ", исправлена" if fixed else "")
         shutil.rmtree(backup, ignore_errors=True)
         return True
-    except Exception as e:
-        # If the swap failed, restore the original directory before returning.
+    except asyncio.TimeoutError:
+        logger.exception("⏱ Таймаут при скачивании/распаковке архива бота #%s.", bot_id)
         if swapped_old and backup.exists():
             try:
                 if bot_dir.exists():
@@ -1427,12 +1429,23 @@ async def restore_bot_files(bot_id: int):
                 logger.exception("КРИТИЧЕСКИ: не удалось вернуть исходные файлы бота #%s", bot_id)
         elif swapped_new and bot_dir.exists():
             shutil.rmtree(bot_dir, ignore_errors=True)
-        logger.warning("Не удалось восстановить файлы бота #%s: %s", bot_id, e)
+        return False
+    except Exception:
+        logger.exception("❌ Не удалось восстановить файлы бота #%s из Telegram Storage.", bot_id)
+        if swapped_old and backup.exists():
+            try:
+                if bot_dir.exists():
+                    shutil.rmtree(bot_dir, ignore_errors=True)
+                os.replace(backup, bot_dir)
+            except Exception:
+                logger.exception("КРИТИЧЕСКИ: не удалось вернуть исходные файлы бота #%s", bot_id)
+        elif swapped_new and bot_dir.exists():
+            shutil.rmtree(bot_dir, ignore_errors=True)
         return False
     finally:
         tmp.unlink(missing_ok=True)
         shutil.rmtree(stage, ignore_errors=True)
-        # Do not delete backup here: on an unexpected rollback failure it is the only copy.
+        # Оставляем backup при неудачном откате: это последняя копия исходного проекта.
 
 
 async def start_user_bot(bot_id):
@@ -3214,42 +3227,84 @@ async def handle_files(message: types.Message, state: FSMContext):
             return
 
     # Восстановление БД владельцем
-    if uid == OWNER_ID and ext == "db" and curr is None:
+    if uid == OWNER_ID and ext in {"db", "sqlite", "sqlite3"} and curr is None:
         tmp_db = DATA_DIR / f"restore_{uuid.uuid4().hex}.db"
+        progress = await message.answer("⏳ <b>Получил файл базы.</b>\n\n1/4 Скачиваю и проверяю SQLite…", parse_mode="HTML")
+        logger.info("📥 Владелец начал восстановление БД: файл=%s, размер Telegram=%s байт",
+                    fname, doc.file_size or 0)
         try:
-            await message.answer("⏳ <i>Загружаю базу и привожу ботов в порядок...</i>", parse_mode="HTML")
-            finfo = await bot.get_file(doc.file_id)
-            await bot.download_file(finfo.file_path, destination=tmp_db)
+            finfo = await asyncio.wait_for(bot.get_file(doc.file_id), timeout=30)
+            await asyncio.wait_for(bot.download_file(finfo.file_path, destination=tmp_db), timeout=90)
             if tmp_db.stat().st_size > MAX_UPLOAD_BYTES:
                 raise ValueError(f"Файл базы превышает лимит загрузки {MAX_UPLOAD_BYTES // (1024*1024)} МБ.")
-            safety_name = swap_database_file(tmp_db)
-
+            logger.info("📥 Файл БД скачан: %.2f МБ. Проверяю целостность SQLite.",
+                        tmp_db.stat().st_size / (1024 * 1024))
+            await progress.edit_text("⏳ <b>Файл скачан.</b>\n\n2/4 Проверяю базу и сохраняю текущую копию…", parse_mode="HTML")
+            safety_name = await asyncio.to_thread(swap_database_file, tmp_db)
+            restored_bots = get_all_bots()
+            archive_count = _db_read(lambda conn: conn.execute("SELECT COUNT(*) FROM bot_archives").fetchone()[0])
+            logger.info("🗄️ База заменена. Проектов в БД: %s; записей Telegram-архивов: %s.",
+                        len(restored_bots), archive_count)
+            await progress.edit_text(
+                f"⏳ <b>База восстановлена.</b>\n\n3/4 Скачиваю архивы проектов из Telegram…\n"
+                f"🤖 Проектов: <b>{len(restored_bots)}</b> · архивов в базе: <b>{archive_count}</b>",
+                parse_mode="HTML")
             restored = 0
-            for b in get_all_bots():
-                if await restore_bot_files(b[0]):
+            missing = 0
+            for index, project in enumerate(restored_bots, 1):
+                bid = project[0]
+                logger.info("📦 Восстановление файлов: проект #%s (%s/%s).", bid, index, len(restored_bots))
+                try:
+                    ok = await asyncio.wait_for(restore_bot_files(bid), timeout=130)
+                except asyncio.TimeoutError:
+                    logger.exception("⏱ Превышено общее время восстановления файлов проекта #%s.", bid)
+                    ok = False
+                if ok:
                     restored += 1
-            # Раньше после подмены базы боты оставались лежать: процессы в памяти
-            # не соответствовали новой БД. Теперь синхронизируем состояние.
+                else:
+                    missing += 1
+                await progress.edit_text(
+                    f"⏳ <b>Восстановление файлов из Telegram</b>\n\n"
+                    f"📦 Обработано: <b>{index}/{len(restored_bots)}</b>\n"
+                    f"✅ Восстановлено: <b>{restored}</b> · ⚠️ Не найдено/ошибка: <b>{missing}</b>\n"
+                    f"🤖 Последний проект: <code>#{bid}</code>",
+                    parse_mode="HTML")
+            await progress.edit_text("⏳ <b>Файлы обработаны.</b>\n\n4/4 Синхронизирую состояние и запускаю проекты…",
+                                     parse_mode="HTML")
+            logger.info("🚀 Синхронизация состояния после восстановления БД.")
             act = await apply_restored_state()
             stats = get_stats()
-            return await message.answer(
-                f"✅ <b>Память восстановлена!</b>\n\n🤖 Записей ботов: <b>{len(get_all_bots())}</b>\n"
-                f"📦 Файловых архивов восстановлено: <b>{restored}</b>\n"
-                f"📊 Подписок активно: <b>{stats['slots'] + stats['hosts']}</b> + 🎫 <b>{stats['vips']}</b>\n"
+            logger.info("✅ Восстановление БД завершено: проектов=%s, архивов восстановлено=%s, без архива/ошибка=%s, запущено=%s, пропущено=%s.",
+                        len(restored_bots), restored, missing, act["started"], act["skipped"])
+            return await progress.edit_text(
+                f"✅ <b>Резервная копия восстановлена!</b>\n\n"
+                f"🤖 Записей ботов: <b>{len(restored_bots)}</b>\n"
+                f"📦 Файлов из Telegram восстановлено: <b>{restored}</b>\n"
+                f"⚠️ Без архива или с ошибкой: <b>{missing}</b>\n"
+                f"📊 Активных подписок: <b>{stats['slots'] + stats['hosts']}</b> + 🎫 <b>{stats['vips']}</b>\n"
                 f"🚀 Ботов запущено: <b>{act['started']}</b>"
                 + (f" · пропущено: <b>{act['skipped']}</b>" if act["skipped"] else "")
                 + (f"\n⏹ Остановлено лишних: <b>{act['stopped']}</b>" if act["stopped"] else "")
-                + (f"\n\n🛟 Старая база сохранена как <code>{safety_name}</code> — "
-                   "если залил не тот бэкап, пришли этот файл обратно."
-                   if safety_name else ""),
+                + (f"\n\n🛟 Старая база сохранена как <code>{html.escape(safety_name)}</code>."
+                   if safety_name else "")
+                + ("\n\n⚠️ Для части проектов в загруженной БД нет Telegram file_id. Bot API не умеет читать историю канала, поэтому такие архивы нельзя автоматически найти по одному ID канала."
+                   if missing else ""),
+                parse_mode="HTML")
+        except asyncio.TimeoutError:
+            logger.exception("⏱ Таймаут восстановления базы/архивов для владельца.")
+            return await progress.edit_text(
+                "⏱ <b>Восстановление прервано по таймауту.</b>\n\n"
+                "Проверь последние строки терминала VS Code. Если база уже была заменена, она сохранена; "
+                "повтори восстановление после устранения причины.",
                 parse_mode="HTML")
         except Exception as e:
-            return await message.answer(f"❌ Ошибка восстановления базы: {e}\n\nТекущая база не тронута.")
+            logger.exception("❌ Ошибка восстановления базы владельцем.")
+            return await progress.edit_text(
+                f"❌ <b>Ошибка восстановления базы:</b>\n<code>{html.escape(str(e)[:1200])}</code>\n\n"
+                "Текущая база до проверки файла не заменяется; если замена уже произошла, рядом сохранена страховочная копия.",
+                parse_mode="HTML")
         finally:
-            try:
-                tmp_db.unlink(missing_ok=True)
-            except Exception:
-                pass
+            tmp_db.unlink(missing_ok=True)
 
     # Новый бот
     allowed, reason = can_add_bot(uid)
