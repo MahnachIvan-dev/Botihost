@@ -38,7 +38,7 @@ from dotenv import load_dotenv
 
 # Telegram Bot API 9.4+: native inline-button backgrounds (blue/green/red).
 # The button itself is styled; no fake colored-square emoji markers are needed.
-def InlineKeyboardButton(*, text, style=None, **kwargs):
+def colored_inline_button(*, text, style=None, **kwargs):
     if style is None:
         callback = str(kwargs.get("callback_data", "")).lower()
         label = str(text).lower()
@@ -55,7 +55,7 @@ def InlineKeyboardButton(*, text, style=None, **kwargs):
             style = "success"
         else:
             style = "primary"
-    return _colored_inline_button(text=text, style=style, **kwargs)
+    return _InlineKeyboardButton(text=text, style=style, **kwargs)
 
 
 load_dotenv(override=False)
