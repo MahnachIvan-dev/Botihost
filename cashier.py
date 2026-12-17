@@ -1038,7 +1038,7 @@ def parse_int(value):
 
 
 async def _vision_request(content):
-    """Запрос к ИИ с деградацией: не все модели принимают reasoning_effort."""
+    """Запрос к Groq Vision; не повторяем заведомо бесполезные ошибки доступа."""
     base = {"model": VISION_MODEL, "messages": [{"role": "user", "content": content}],
             "temperature": 0.05, "max_completion_tokens": 500}
     attempts = [{**base, "reasoning_effort": "none", "response_format": {"type": "json_object"}},
@@ -1051,7 +1051,20 @@ async def _vision_request(content):
             return r.choices[0].message.content
         except Exception as e:
             last = e
-            log.warning("vision attempt %s/%s не прошёл: %s", i, len(attempts), e)
+            status = getattr(e, "status_code", None)
+            body = getattr(e, "body", None) or getattr(e, "response", None)
+            log.error("Groq Vision attempt %s/%s failed: status=%s error=%s body=%s",
+                      i, len(attempts), status, str(e)[:800], str(body)[:1200] if body else "-")
+            # 401/403 — ключ или доступ к проекту/модели. Повтор с другими
+            # параметрами не поможет и только задержит ручную проверку.
+            if status in (401, 403):
+                raise RuntimeError(
+                    f"Groq API вернул HTTP {status}. Проверь CASHIER_GROQ_API_KEY/GROQ_API_KEY, "
+                    f"права API-ключа и доступ организации к модели {VISION_MODEL}."
+                ) from e
+            # Перебираем совместимые параметры только при ошибках формата запроса.
+            if status not in (None, 400, 422) and i < len(attempts):
+                raise
     raise last
 
 
@@ -1102,7 +1115,17 @@ async def analyze_two_images(img1, img2, plan_id, tz_offset, tz_name):
         raw = await _vision_request(content)
     except Exception as e:
         log.exception("vision error")
-        return {"is_valid": False, "reason": f"Ошибка анализа изображения ИИ: {e}"}
+        status = getattr(e, "status_code", None)
+        reason = str(e)
+        if "HTTP 403" in reason:
+            reason = ("Groq отклонил запрос (HTTP 403): проверь API-ключ кассира, "
+                      "права доступа и разрешение на использование модели. Автоматическое решение отключено.")
+        elif "HTTP 401" in reason:
+            reason = "Groq не принял API-ключ кассира (HTTP 401). Нужна проверка ключа владельцем."
+        else:
+            reason = f"Groq Vision временно недоступен: {reason[:500]}"
+        return {"is_valid": False, "needs_manual_review": True, "decision": "manual",
+                "reason": reason, "ai_error_status": status}
 
     result = _extract_json(raw)
     if not isinstance(result, dict):
