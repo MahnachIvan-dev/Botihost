@@ -2711,7 +2711,9 @@ MAX_ZIP_FILES = max(10, min(5000, int(os.environ.get("MAX_ZIP_FILES", "500"))))
 MAX_ZIP_UNCOMPRESSED = max(MAX_UPLOAD_BYTES, int(os.environ.get("MAX_ZIP_UNCOMPRESSED_MB", "100")) * 1024 * 1024)
 MAX_ZIP_RATIO = max(20, min(1000, int(os.environ.get("MAX_ZIP_RATIO", "200"))))
 MAX_ZIP_DEPTH = max(3, min(30, int(os.environ.get("MAX_ZIP_DEPTH", "12"))))
-MAX_TELEGRAM_ARCHIVE_BYTES = 49 * 1024 * 1024
+# Telegram cloud Bot API getFile download limit: 20 MB.
+# Keep generated ZIPs within this limit so they can actually be restored later.
+MAX_TELEGRAM_ARCHIVE_BYTES = 20 * 1024 * 1024
 # Global storage guard. Existing files are never deleted when a limit is reached.
 MAX_TOTAL_BOTS_BYTES = max(256, int(os.environ.get("MAX_TOTAL_BOTS_MB", "2048"))) * 1024 * 1024
 MIN_FREE_DISK_BYTES = max(64, int(os.environ.get("MIN_FREE_DISK_MB", "256"))) * 1024 * 1024
@@ -3039,6 +3041,66 @@ def resolve_entry_point(bot_id: int, bot_dir: Path, stored: str):
 # 📤 ЗАГРУЗКА ФАЙЛОВ
 # ═══════════════════════════════════════════════════════════════
 
+
+
+async def restore_uploaded_bot_archive(bot_id: int, file_id: str):
+    """Restore a forwarded BotHost ZIP directly into its original project."""
+    b = get_bot(bot_id)
+    if not b:
+        raise ValueError("Проект из этого бэкапа больше не найден в базе BotHost.")
+    bot_dir = BOTS_DIR / f"bot_{bot_id}"
+    tmp = DATA_DIR / f"restore_upload_{bot_id}_{uuid.uuid4().hex}.zip"
+    stage = BOTS_DIR / f".restore_upload_stage_{bot_id}_{uuid.uuid4().hex}"
+    backup = BOTS_DIR / f".restore_upload_backup_{bot_id}_{uuid.uuid4().hex}"
+    was_running = bot_id in running_bots
+    swapped_old = False
+    swapped_new = False
+    try:
+        info = await bot.get_file(file_id)
+        if info.file_size and info.file_size > MAX_TELEGRAM_ARCHIVE_BYTES:
+            raise ValueError("Архив больше 20 МБ. Telegram Bot API не позволяет скачать такой файл; нужен архив меньшего размера.")
+        await bot.download_file(info.file_path, destination=tmp)
+        if tmp.stat().st_size > MAX_TELEGRAM_ARCHIVE_BYTES:
+            raise ValueError("Скачанный архив превышает лимит Telegram Bot API (20 МБ).")
+        stage.mkdir(parents=True, exist_ok=False)
+        with zipfile.ZipFile(tmp, "r") as zf:
+            await asyncio.to_thread(safe_extract_zip, zf, stage)
+        if not get_python_files(stage):
+            raise ValueError("В ZIP не найдено ни одного Python-файла.")
+        if was_running:
+            await stop_user_bot(bot_id)
+        if bot_dir.exists():
+            os.replace(bot_dir, backup)
+            swapped_old = True
+        os.replace(stage, bot_dir)
+        swapped_new = True
+        stored_entry = b[7] if len(b) > 7 else ""
+        entry_point, _ = resolve_entry_point(bot_id, bot_dir, stored_entry)
+        if not entry_point:
+            raise ValueError("Не удалось определить файл запуска проекта.")
+        write_wrapper(bot_dir, entry_point)
+        shutil.rmtree(backup, ignore_errors=True)
+        restarted = False
+        if was_running and not b[6] and not is_user_banned(b[1]) and has_active_slot(b[1]):
+            restarted = await start_user_bot(bot_id)
+        await archive_bot_files(bot_id)
+        return entry_point, restarted
+    except Exception:
+        if swapped_old and backup.exists():
+            try:
+                if bot_dir.exists():
+                    shutil.rmtree(bot_dir, ignore_errors=True)
+                os.replace(backup, bot_dir)
+            except Exception:
+                logger.exception("КРИТИЧЕСКИ: не удалось вернуть исходный проект #%s после загрузки ZIP", bot_id)
+        elif swapped_new and bot_dir.exists():
+            shutil.rmtree(bot_dir, ignore_errors=True)
+        raise
+    finally:
+        tmp.unlink(missing_ok=True)
+        shutil.rmtree(stage, ignore_errors=True)
+
+
 @dp.message(F.document)
 async def handle_files(message: types.Message, state: FSMContext):
     uid = message.from_user.id
@@ -3108,6 +3170,48 @@ async def handle_files(message: types.Message, state: FSMContext):
             await message.answer(f"❌ Ошибка: {e}")
         await state.clear()
         return
+
+    # Прямое восстановление пересланного BotHost ZIP из Telegram Storage.
+    # Архивы BotHost содержат BOT_ID в подписи; без него обычная загрузка проекта не меняется.
+    if ext == "zip" and curr is None:
+        caption = message.caption or ""
+        match = re.search(r"(?m)^BOT_ID\\s*=\\s*<?(\\d+)>?\\s*$", caption)
+        if match:
+            target_bid = int(match.group(1))
+            target_bot = get_bot(target_bid)
+            if not target_bot:
+                return await message.answer(
+                    "⚠️ <b>Проект из этого бэкапа не найден.</b>\n"
+                    "Возможно, база данных ещё не восстановлена.",
+                    parse_mode="HTML")
+            if target_bot[1] != uid and not is_admin(uid):
+                return await message.answer("🔒 Этот архив принадлежит другому пользователю.")
+            progress = await message.answer(
+                "♻️ <b>Восстанавливаю проект</b>\n\n"
+                f"📦 Архив: <code>{html.escape(fname)}</code>\n"
+                f"🤖 Проект: <b>#{target_bid}</b>\n"
+                "⏳ Проверяю ZIP и безопасно заменяю файлы…",
+                parse_mode="HTML")
+            try:
+                entry_point, restarted = await restore_uploaded_bot_archive(target_bid, doc.file_id)
+                await progress.edit_text(
+                    "✅ <b>Проект успешно восстановлен!</b>\n\n"
+                    f"🤖 Проект: <b>#{target_bid}</b>\n"
+                    f"📄 Точка запуска: <code>{html.escape(entry_point)}</code>\n"
+                    + ("🟢 Бот снова запущен." if restarted else "ℹ️ Файлы восстановлены; состояние запуска не изменено."),
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                        [InlineKeyboardButton(text="🤖 Мои проекты", callback_data="mybots")],
+                        [InlineKeyboardButton(text="🏠 Главное меню", callback_data="back_main")]
+                    ]),
+                    parse_mode="HTML")
+            except Exception as e:
+                logger.exception("Ошибка прямого восстановления ZIP для проекта #%s", target_bid)
+                await progress.edit_text(
+                    "❌ <b>Не удалось восстановить архив.</b>\n\n"
+                    f"<code>{html.escape(str(e)[:900])}</code>\n\n"
+                    "Текущие файлы проекта сохранены.",
+                    parse_mode="HTML")
+            return
 
     # Восстановление БД владельцем
     if uid == OWNER_ID and ext == "db" and curr is None:
