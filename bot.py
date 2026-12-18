@@ -363,7 +363,8 @@ restart_tasks: Dict[int, asyncio.Task] = {}
 groq_client = None
 if GROQ_AVAILABLE and GROQ_API_KEY:
     try:
-        groq_client = AsyncGroq(api_key=GROQ_API_KEY)
+        # Keep the configured endpoint consistent for both BotHost and Cashier.
+        groq_client = AsyncGroq(api_key=GROQ_API_KEY, base_url=GROQ_BASE_URL)
     except Exception as e:
         logger.error(f"⚠️ Ошибка ИИ: {e}")
 
@@ -2083,6 +2084,7 @@ async def analyze_with_groq(logs):
                 model=model_name,
                 temperature=0.2,
                 max_completion_tokens=500,
+                reasoning_effort=os.environ.get("BOT_GROQ_REASONING_EFFORT", "medium").strip() or "medium",
             )
             answer = response.choices[0].message.content
             if answer:
