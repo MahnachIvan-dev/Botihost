@@ -74,11 +74,11 @@
 
 ### Локальный Windows
 
-1. Установи Docker Desktop и включи WSL 2 backend.
-2. Запусти Docker Desktop и дождись статуса Engine running.
-3. Проверь в PowerShell: docker version и docker info.
-4. Для своих доверенных проектов на личном ноутбуке Windows укажи BOT_RUNTIME=process и DATA_DIR=./data. В этом режиме Docker/WSL2 не нужен; каждый проект получает отдельное .venv, а зависимости ставятся автоматически.
-5. Важно: process не изолирует код ботов от файлов Windows и подходит только для собственных/доверенных проектов. Для публичного хостинга чужих ботов включи Docker Engine и оставь BOT_RUNTIME=docker.
+1. Для запуска только своих доверенных проектов Docker Desktop не требуется: BotHost автоматически выбирает BOT_RUNTIME=process на Windows, если переменная не задана.
+2. В .env укажи DATA_DIR=./data. Если там уже есть BOT_RUNTIME=docker, замени его на BOT_RUNTIME=process.
+3. При первом запуске каждого проекта BotHost создаёт отдельное .venv и устанавливает зависимости из requirements*.txt.
+4. Если нужно запускать чужие/недоверенные проекты, используй Docker Desktop с WSL 2: включи виртуализацию и установи Docker Engine, затем укажи BOT_RUNTIME=docker и проверь docker version и docker info.
+5. Важно: process не изолирует код ботов от файлов Windows и подходит только для собственных/доверенных проектов. Для публичного хостинга чужих ботов используй Docker.
 
 ### Linux VPS
 
