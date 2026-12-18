@@ -1218,7 +1218,7 @@ dp.callback_query.middleware(BanMiddleware())
 # ═══════════════════════════════════════════════════════════════
 
 WRAPPER_CODE = r'''#!/usr/bin/env python3
-import os, sys, subprocess, time, signal, hashlib, re, venv, json, shutil, tempfile
+import os, sys, subprocess, time, signal, hashlib, re, venv, json, shutil, tempfile, ast, glob, importlib.util
 try:
     import fcntl
 except ImportError:
@@ -1229,91 +1229,165 @@ except ImportError:
     msvcrt = None
 
 def pip_run(args, **kwargs):
-    """Serialize pip writes across projects on Linux and Windows."""
-    lock_path = os.path.join(tempfile.gettempdir(), "bothost-pip-install.lock")
-    lock = open(lock_path, "a+b")
+    lock = open(os.path.join(tempfile.gettempdir(), "bothost-pip-install.lock"), "a+b")
     locked = False
     try:
         if fcntl is not None:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-            locked = True
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX); locked = True
         elif msvcrt is not None:
             lock.seek(0, os.SEEK_END)
-            if lock.tell() == 0:
-                lock.write(b"0")
-                lock.flush()
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-            locked = True
+            if lock.tell() == 0: lock.write(b"0"); lock.flush()
+            lock.seek(0); msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1); locked = True
         return subprocess.run(args, **kwargs)
     finally:
         if locked and fcntl is not None:
-            try:
-                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-            except Exception:
-                pass
+            try: fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            except Exception: pass
         elif locked and msvcrt is not None:
-            try:
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
-            except Exception:
-                pass
+            try: lock.seek(0); msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            except Exception: pass
         lock.close()
 
 ENTRY_POINT = "{{ENTRY_POINT}}"
+READY_MARKER = ".bothost-ready"
 print(f"\n[ BotHost ] Подготовка проекта... Точка входа: {ENTRY_POINT}", flush=True)
+try: os.remove(READY_MARKER)
+except FileNotFoundError: pass
+
 VENV_DIR = ".venv"
 PYBIN = os.path.join(VENV_DIR, "bin", "python") if os.name != "nt" else os.path.join(VENV_DIR, "Scripts", "python.exe")
-if not os.path.exists(PYBIN):
-    free_bytes = shutil.disk_usage(".").free
-    if free_bytes < 256 * 1024 * 1024:
-        print("[ BotHost ] Недостаточно свободного места для создания окружения (нужно не менее 256 МБ).", flush=True)
-        sys.exit(28)
-    print("[ BotHost ] Создаю изолированное окружение...", flush=True)
-    venv.EnvBuilder(with_pip=True).create(VENV_DIR)
-req_files=[]
+venv_created = not os.path.exists(PYBIN)
+if venv_created:
+    if shutil.disk_usage(".").free < 256 * 1024 * 1024:
+        print("[ BotHost ] Недостаточно места для виртуального окружения (нужно 256 МБ).", flush=True); sys.exit(28)
+    print("[ BotHost ] Создаю/восстанавливаю изолированное окружение...", flush=True)
+    try: venv.EnvBuilder(with_pip=True, clear=os.path.isdir(VENV_DIR)).create(VENV_DIR)
+    except Exception as exc:
+        print(f"[ BotHost ] Ошибка создания .venv: {exc}", flush=True); sys.exit(29)
+
+IMPORT_TO_PACKAGE = {
+    "telegram":"python-telegram-bot", "PIL":"Pillow", "cv2":"opencv-python",
+    "bs4":"beautifulsoup4", "dotenv":"python-dotenv", "yaml":"PyYAML",
+    "Crypto":"pycryptodome", "dateutil":"python-dateutil", "jwt":"PyJWT",
+    "multipart":"python-multipart", "fitz":"PyMuPDF", "openai":"openai",
+    "groq":"groq", "aiogram":"aiogram", "discord":"discord.py",
+    "discord_slash":"discord-py-slash-command", "requests":"requests",
+    "aiohttp":"aiohttp", "flask":"flask", "fastapi":"fastapi", "uvicorn":"uvicorn",
+    "pydantic":"pydantic", "sqlalchemy":"sqlalchemy", "redis":"redis", "pymongo":"pymongo",
+    "motor":"motor", "apscheduler":"APScheduler", "googleapiclient":"google-api-python-client",
+    "google_auth_oauthlib":"google-auth-oauthlib", "websocket":"websocket-client",
+    "win32api":"pywin32", "win32con":"pywin32", "magic":"python-magic",
+    "orjson":"orjson", "aiosqlite":"aiosqlite", "asyncpg":"asyncpg",
+    "psycopg2":"psycopg2-binary", "mysql":"mysql-connector-python",
+    "sklearn":"scikit-learn", "numpy":"numpy", "pandas":"pandas",
+    "matplotlib":"matplotlib", "lxml":"lxml", "aiofiles":"aiofiles",
+    "pytz":"pytz", "cryptography":"cryptography", "stripe":"stripe", "celery":"celery"
+}
+
+def local_module_exists(name):
+    rel = name.replace(".", os.sep)
+    return os.path.isfile(rel + ".py") or os.path.isfile(os.path.join(rel, "__init__.py"))
+
+def scan_missing_imports():
+    imports = set()
+    for root, dirs, files in os.walk("."):
+        dirs[:] = [d for d in dirs if d not in {VENV_DIR, "__pycache__", ".git", ".pytest_cache"}]
+        for filename in files:
+            if not filename.endswith(".py") or filename == "wrapper.py": continue
+            path = os.path.join(root, filename)
+            try:
+                with open(path, "r", encoding="utf-8-sig", errors="ignore") as stream:
+                    tree = ast.parse(stream.read(), filename=path)
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        imports.update(alias.name.split(".")[0] for alias in node.names)
+                    elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                        imports.add(node.module.split(".")[0])
+            except (SyntaxError, OSError, UnicodeError):
+                continue
+    for site_dir in glob.glob(os.path.join(VENV_DIR, "lib", "python*", "site-packages")) + glob.glob(os.path.join(VENV_DIR, "Lib", "site-packages")):
+        if site_dir not in sys.path: sys.path.insert(0, site_dir)
+    stdlib = getattr(sys, "stdlib_module_names", set())
+    missing = []
+    for name in sorted(imports):
+        if not name or name in stdlib or name in sys.builtin_module_names or local_module_exists(name): continue
+        try:
+            if importlib.util.find_spec(name) is not None: continue
+        except (ImportError, ValueError, ModuleNotFoundError):
+            pass
+        package = IMPORT_TO_PACKAGE.get(name, name)
+        if package not in missing: missing.append(package)
+    return missing
+
+def install_package(package, reason="автоматическое определение импорта"):
+    print(f"[ BotHost ] Устанавливаю {package} ({reason})...", flush=True)
+    result = pip_run([PYBIN, "-m", "pip", "install", package, "--no-cache-dir",
+                      "--disable-pip-version-check", "--retries", "2", "--timeout", "25"], timeout=240)
+    if result.returncode:
+        print(f"[ BotHost ] Не удалось установить {package}; смотри вывод pip выше.", flush=True)
+        return False
+    return True
+
+req_files = []
 for root, dirs, files in os.walk("."):
-    dirs[:] = [d for d in dirs if d not in {VENV_DIR, "__pycache__", ".git"}]
+    dirs[:] = [d for d in dirs if d not in {VENV_DIR, "__pycache__", ".git", ".pytest_cache"}]
     for name in files:
-        low=name.lower()
-        if low=="requirements.txt" or (low.startswith("requirements") and low.endswith(".txt")):
-            req_files.append(os.path.join(root,name))
-req_files=sorted(set(req_files))
-digest=hashlib.sha256()
-for rf in req_files:
-    digest.update(rf.encode()); digest.update(open(rf,"rb").read())
-req_hash=digest.hexdigest(); marker=".requirements.installed"
-old_hash=open(marker,encoding="utf-8").read().strip() if os.path.exists(marker) else ""
-if req_files and req_hash != old_hash:
-    for rf in req_files:
+        low = name.lower()
+        if low == "requirements.txt" or (low.startswith("requirements") and low.endswith(".txt")):
+            req_files.append(os.path.join(root, name))
+req_files = sorted(set(req_files))
+digest = hashlib.sha256()
+for req_file in req_files:
+    digest.update(req_file.encode("utf-8", errors="replace"))
+    with open(req_file, "rb") as stream: digest.update(stream.read())
+req_hash = digest.hexdigest()
+try:
+    with open(".requirements.installed", encoding="utf-8") as stream: old_hash = stream.read().strip()
+except OSError: old_hash = ""
+
+# A recreated virtualenv invalidates the old dependency marker.
+if req_files and (venv_created or req_hash != old_hash):
+    for req_file in req_files:
         if shutil.disk_usage(".").free < 256 * 1024 * 1024:
-            print("[ BotHost ] Недостаточно свободного места для установки зависимостей (нужно не менее 256 МБ).", flush=True)
-            sys.exit(28)
-        print(f"[ BotHost ] Устанавливаю зависимости: {rf}", flush=True)
-        r=pip_run([PYBIN,"-m","pip","install","-r",rf,"--no-cache-dir","--disable-pip-version-check"], timeout=300)
-        if r.returncode: sys.exit(r.returncode)
-    open(marker,"w",encoding="utf-8").write(req_hash)
-IMPORT_TO_PACKAGE={"telegram":"python-telegram-bot","PIL":"Pillow","cv2":"opencv-python","bs4":"beautifulsoup4","dotenv":"python-dotenv","yaml":"PyYAML","Crypto":"pycryptodome","dateutil":"python-dateutil","jwt":"PyJWT","multipart":"python-multipart","fitz":"PyMuPDF","openai":"openai","groq":"groq","aiogram":"aiogram","discord":"discord.py","requests":"requests","aiohttp":"aiohttp","flask":"flask","fastapi":"fastapi","uvicorn":"uvicorn","pydantic":"pydantic","sqlalchemy":"sqlalchemy","redis":"redis","pymongo":"pymongo"}
+            print("[ BotHost ] Недостаточно места для установки зависимостей.", flush=True); sys.exit(28)
+        print(f"[ BotHost ] Устанавливаю зависимости из {req_file}...", flush=True)
+        result = pip_run([PYBIN, "-m", "pip", "install", "-r", req_file, "--no-cache-dir",
+                          "--disable-pip-version-check", "--retries", "2", "--timeout", "25"], timeout=900)
+        if result.returncode:
+            print(f"[ BotHost ] Ошибка установки {req_file}; бот не запускаю.", flush=True); sys.exit(result.returncode)
+    with open(".requirements.installed", "w", encoding="utf-8") as stream: stream.write(req_hash)
 
-def ensure_telegram_package():
-    # `telegram` on PyPI (0.0.1) is not python-telegram-bot.
-    # A bot using `from telegram import ...` needs python-telegram-bot.
-    try:
-        import telegram
-        if not hasattr(telegram, "Bot"):
-            print("[ BotHost ] Обнаружен неправильный пакет telegram; заменяю на python-telegram-bot...", flush=True)
-            pip_run([PYBIN,"-m","pip","uninstall","-y","telegram"], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, timeout=60)
-            r=pip_run([PYBIN,"-m","pip","install","python-telegram-bot","--no-cache-dir","--disable-pip-version-check"], timeout=180)
-            if r.returncode:
-                print("[ BotHost ] Не удалось установить python-telegram-bot", flush=True)
-                sys.exit(r.returncode)
-    except ImportError:
-        pass
+# Also discover dependencies when a project has no requirements.txt.
+print("[ BotHost ] Анализирую импорты проекта и ищу недостающие библиотеки...", flush=True)
+missing_packages = scan_missing_imports()
+failed_packages = []
+for package in missing_packages[:40]:
+    if shutil.disk_usage(".").free < 256 * 1024 * 1024:
+        print("[ BotHost ] Недостаточно места для дополнительных библиотек.", flush=True); sys.exit(28)
+    if not install_package(package): failed_packages.append(package)
+if len(missing_packages) > 40:
+    print(f"[ BotHost ] Найдено ещё {len(missing_packages)-40} импортов; лимит автоустановки за один запуск — 40.", flush=True)
+if failed_packages:
+    print("[ BotHost ] Не удалось автоматически определить/установить: " + ", ".join(failed_packages), flush=True)
 
-ensure_telegram_package()
-print("[ BotHost ] Зависимости готовы, запускаю проект...", flush=True)
-process=None
-def handle_signal(signum,frame):
+# Keep the correct distribution for the common telegram import.
+try:
+    import telegram
+    if not hasattr(telegram, "Bot"):
+        print("[ BotHost ] Исправляю конфликт пакета telegram...", flush=True)
+        pip_run([PYBIN, "-m", "pip", "uninstall", "-y", "telegram"], timeout=90)
+        if not install_package("python-telegram-bot", "исправление конфликта telegram"): sys.exit(30)
+except ImportError:
+    pass
+
+print("[ BotHost ] Подготовка зависимостей завершена; запускаю приложение.", flush=True)
+try:
+    with open(READY_MARKER, "w", encoding="utf-8") as stream: stream.write(str(time.time()))
+except OSError as exc:
+    print(f"[ BotHost ] Не удалось записать маркер готовности: {exc}", flush=True); sys.exit(31)
+
+process = None
+def handle_signal(signum, frame):
     global process
     if process:
         try: process.terminate(); process.wait(timeout=5)
@@ -1321,32 +1395,43 @@ def handle_signal(signum,frame):
             try: process.kill()
             except Exception: pass
     sys.exit(0)
-signal.signal(signal.SIGTERM,handle_signal); signal.signal(signal.SIGINT,handle_signal)
-env={k:v for k,v in os.environ.items() if k not in {"BOT_TOKEN","CASHIER_TOKEN","GROQ_API_KEY","SYNC_CHANNEL_ID","SYNC_SECRET","OWNER_ID","OWNER_USERNAME","VERIFIER_BOT","DATABASE_URL","DATA_DIR","BOTHOST_USER_ENV","BOTHOST_BOT_TOKEN"} and not k.startswith("RAILWAY_")}
-env["PYTHONUNBUFFERED"]="1"
+signal.signal(signal.SIGTERM, handle_signal)
+signal.signal(signal.SIGINT, handle_signal)
+
+env = {k:v for k,v in os.environ.items() if k not in {
+    "BOT_TOKEN","CASHIER_TOKEN","GROQ_API_KEY","SYNC_CHANNEL_ID","SYNC_SECRET",
+    "OWNER_ID","OWNER_USERNAME","VERIFIER_BOT","DATABASE_URL","DATA_DIR",
+    "BOTHOST_USER_ENV","BOTHOST_BOT_TOKEN"
+} and not k.startswith("RAILWAY_")}
+env["PYTHONUNBUFFERED"] = "1"
 try:
-    user_env=json.loads(os.environ.get("BOTHOST_USER_ENV","{}"))
-    if isinstance(user_env,dict): env.update({str(k):str(v) for k,v in user_env.items() if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*",str(k))})
+    user_env = json.loads(os.environ.get("BOTHOST_USER_ENV", "{}"))
+    if isinstance(user_env, dict):
+        env.update({str(k):str(v) for k,v in user_env.items() if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k))})
 except Exception: pass
-if os.environ.get("BOTHOST_BOT_TOKEN"): env["BOT_TOKEN"]=os.environ["BOTHOST_BOT_TOKEN"]
-attempt=0
-while attempt<4:
-    process=subprocess.Popen([PYBIN,"-u",ENTRY_POINT],env=env,stdout=sys.stdout,stderr=subprocess.STDOUT)
+if os.environ.get("BOTHOST_BOT_TOKEN"): env["BOT_TOKEN"] = os.environ["BOTHOST_BOT_TOKEN"]
+
+attempt = 0
+while attempt < 8:
+    try: launch_log_offset = os.path.getsize("bot.log") if os.path.isfile("bot.log") else 0
+    except OSError: launch_log_offset = 0
+    process = subprocess.Popen([PYBIN, "-u", ENTRY_POINT], env=env, stdout=sys.stdout, stderr=subprocess.STDOUT)
     while process.poll() is None: time.sleep(1)
-    ret=process.returncode
-    if ret==0: sys.exit(0)
-    attempt+=1
-    # Автоустановка отсутствующего модуля по последнему логу процесса.
-    missing=None
-    if os.path.exists("bot.log"):
-        txt=open("bot.log",encoding="utf-8",errors="ignore").read()[-12000:]
-        m=re.findall(r"No module named ['\"]([^'\"]+)",txt)
-        if m: missing=m[-1].split('.')[0]
+    ret = process.returncode
+    if ret == 0: sys.exit(0)
+    attempt += 1
+    missing = None
+    try:
+        with open("bot.log", "r", encoding="utf-8", errors="ignore") as stream:
+            stream.seek(launch_log_offset)
+            matches = re.findall(r"No module named ['\"]([^'\"]+)", stream.read()[-30000:])
+        if matches: missing = matches[-1].split(".")[0]
+    except OSError: pass
     if not missing: sys.exit(ret)
-    package=IMPORT_TO_PACKAGE.get(missing,missing)
-    print(f"[ BotHost ] Не хватает {missing}; устанавливаю {package}...",flush=True)
-    r=pip_run([PYBIN,"-m","pip","install",package,"--no-cache-dir","--disable-pip-version-check"], timeout=180)
-    if r.returncode: sys.exit(ret)
+    package = IMPORT_TO_PACKAGE.get(missing, missing)
+    print(f"[ BotHost ] Не хватает модуля {missing}; устанавливаю {package} (попытка {attempt}/8)...", flush=True)
+    if not install_package(package, "обработка ModuleNotFoundError"): sys.exit(ret)
+print("[ BotHost ] Исчерпаны попытки восстановления зависимостей.", flush=True)
 sys.exit(ret)
 '''
 
@@ -1533,6 +1618,8 @@ async def start_user_bot(bot_id):
                 except Exception:
                     pass
             write_wrapper(bot_dir, ep)
+            ready_marker = bot_dir / ".bothost-ready"
+            ready_marker.unlink(missing_ok=True)
             log_file = bot_dir / "bot.log"
             with open(log_file, "a", encoding="utf-8") as f:
                 f.write(f"\n[{datetime.now().strftime('%d.%m %H:%M:%S')}] === ЗАПУСК БОТА #{bot_id} ===\n")
@@ -1571,7 +1658,32 @@ async def start_user_bot(bot_id):
                 # The child process owns its redirected descriptor; don't leak one FD per launch.
                 lf.close()
             running_bots[bot_id] = proc
-            await asyncio.sleep(4)
+            # Статус «Запущен» выставляется только после подготовки окружения и зависимостей.
+            ready_deadline = time.monotonic() + 900
+            while time.monotonic() < ready_deadline:
+                if proc.poll() is not None:
+                    if running_bots.get(bot_id) is proc:
+                        running_bots.pop(bot_id, None)
+                    _db_retry(lambda conn: conn.execute("UPDATE bots SET status='error' WHERE id=?", (bot_id,)))
+                    return False
+                if ready_marker.is_file():
+                    break
+                await asyncio.sleep(1)
+            else:
+                logger.error("Таймаут подготовки зависимостей бота #%s (15 минут).", bot_id)
+                try:
+                    if BOT_RUNTIME == "docker":
+                        await asyncio.to_thread(subprocess.run, [shutil.which("docker") or "docker", "stop", "--time", "3", docker_container_name(bot_id)],
+                                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, check=False)
+                    else:
+                        proc.terminate()
+                except Exception:
+                    pass
+                if running_bots.get(bot_id) is proc:
+                    running_bots.pop(bot_id, None)
+                _db_retry(lambda conn: conn.execute("UPDATE bots SET status='error' WHERE id=?", (bot_id,)))
+                return False
+            await asyncio.sleep(3)
             if proc.poll() is not None:
                 if running_bots.get(bot_id) is proc:
                     running_bots.pop(bot_id, None)
@@ -2816,7 +2928,7 @@ MAX_TELEGRAM_ARCHIVE_BYTES = 20 * 1024 * 1024
 MAX_TOTAL_BOTS_BYTES = max(256, int(os.environ.get("MAX_TOTAL_BOTS_MB", "2048"))) * 1024 * 1024
 MIN_FREE_DISK_BYTES = max(64, int(os.environ.get("MIN_FREE_DISK_MB", "256"))) * 1024 * 1024
 ARCHIVE_EXCLUDE_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
-ARCHIVE_EXCLUDE_FILES = {"wrapper.py", "bot.log", ".requirements.installed"}
+ARCHIVE_EXCLUDE_FILES = {"wrapper.py", "bot.log", ".requirements.installed", ".bothost-ready"}
 MAX_BOT_LOG_BYTES = max(2, min(64, int(os.environ.get("MAX_BOT_LOG_MB", "8")))) * 1024 * 1024
 BOT_LOG_KEEP_BYTES = min(2 * 1024 * 1024, max(512 * 1024, MAX_BOT_LOG_BYTES // 10))
 
