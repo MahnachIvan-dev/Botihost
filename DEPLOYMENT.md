@@ -77,8 +77,8 @@
 1. Установи Docker Desktop и включи WSL 2 backend.
 2. Запусти Docker Desktop и дождись статуса Engine running.
 3. Проверь в PowerShell: docker version и docker info.
-4. В .env укажи BOT_RUNTIME=docker и DATA_DIR=./data.
-5. Запусти BotHost обычным способом. Первый запуск пользовательского бота соберёт runtime-образ.
+4. Для своих доверенных проектов на личном ноутбуке Windows укажи BOT_RUNTIME=process и DATA_DIR=./data. В этом режиме Docker/WSL2 не нужен; каждый проект получает отдельное .venv, а зависимости ставятся автоматически.
+5. Важно: process не изолирует код ботов от файлов Windows и подходит только для собственных/доверенных проектов. Для публичного хостинга чужих ботов включи Docker Engine и оставь BOT_RUNTIME=docker.
 
 ### Linux VPS
 
