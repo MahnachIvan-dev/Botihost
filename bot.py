@@ -127,6 +127,9 @@ except ValueError:
     OWNER_ID = 0
 OWNER_USERNAME = os.environ.get("OWNER_USERNAME", "").strip().lstrip("@")
 GROQ_API_KEY = os.environ.get("BOT_GROQ_API_KEY", "").strip() or os.environ.get("GROQ_API_KEY", "").strip()
+GROQ_BASE_URL = os.environ.get("GROQ_BASE_URL", "https://api.groq.com/openai/v1").strip()
+BOT_GROQ_MODEL = os.environ.get("BOT_GROQ_MODEL", os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")).strip()
+BOT_GROQ_FALLBACK_MODEL = os.environ.get("BOT_GROQ_FALLBACK_MODEL", "openai/gpt-oss-20b").strip()
 
 VERIFIER_BOT_USERNAME = os.environ.get("VERIFIER_BOT", "BotHostoplatiBot").lstrip("@")
 # ID закрытого канала, где сидят оба бота (начинается с -100)
@@ -2060,18 +2063,46 @@ async def auto_backup():
 
 async def analyze_with_groq(logs):
     if not groq_client:
-        return "❌ **AI-дебаггер недоступен.**\nОтсутствует ключ `GROQ_API_KEY`."
+        return "❌ **AI-дебаггер недоступен.**\nНе задан BOT_GROQ_API_KEY или GROQ_API_KEY."
     if not logs.strip():
         return "📭 Логи пустые, нечего анализировать."
-    try:
-        response = await groq_client.chat.completions.create(
-            messages=[{"role": "system", "content": "Ты опытный Python разработчик BotHost. Найди ошибку в логах. Отвечай кратко на русском в HTML: <b>❓ Проблема:</b> ... <b>📍 Где:</b> ... <b>💡 Решение:</b> ..."},
-                      {"role": "user", "content": f"Лог:\n\n{logs[-2500:]}"}],
-            model="qwen/qwen3.8-27b", temperature=0.2, max_completion_tokens=350, reasoning_effort="none"
-        )
-        return response.choices[0].message.content
-    except Exception as e:
-        return f"❌ Ошибка нейросети: {e}"
+
+    messages = [
+        {"role": "system", "content": "Ты опытный Python разработчик BotHost. Найди ошибку в логах. Отвечай кратко на русском в HTML: <b>❓ Проблема:</b> ... <b>📍 Где:</b> ... <b>💡 Решение:</b> ..."},
+        {"role": "user", "content": f"Лог:\n\n{logs[-2500:]}"},
+    ]
+    models = [BOT_GROQ_MODEL]
+    if BOT_GROQ_FALLBACK_MODEL and BOT_GROQ_FALLBACK_MODEL not in models:
+        models.append(BOT_GROQ_FALLBACK_MODEL)
+
+    last_error = None
+    for index, model_name in enumerate(models):
+        try:
+            response = await groq_client.chat.completions.create(
+                messages=messages,
+                model=model_name,
+                temperature=0.2,
+                max_completion_tokens=500,
+            )
+            answer = response.choices[0].message.content
+            if answer:
+                return answer
+            raise RuntimeError(f"Модель {model_name} вернула пустой ответ.")
+        except Exception as e:
+            last_error = e
+            status = getattr(e, "status_code", None)
+            logger.warning("Groq AI model %s failed: HTTP %s: %s", model_name, status, str(e)[:500])
+            # 401/403 означают проблему ключа/доступа; другая модель её не исправит.
+            if status in (401, 403):
+                return (
+                    f"❌ Groq API вернул HTTP {status}. Проверь BOT_GROQ_API_KEY/GROQ_API_KEY, "
+                    "проект ключа и права организации. Если ключ публиковался в GitHub, отзови его "
+                    "и создай новый. Переключение модели эту ошибку не исправит."
+                )
+            if index + 1 < len(models):
+                continue
+
+    return f"❌ Ошибка Groq AI: {last_error}"
 
 
 # ═══════════════════════════════════════════════════════════════
