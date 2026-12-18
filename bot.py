@@ -162,9 +162,11 @@ INTERNAL_CASHIER = INTERNAL_CASHIER_MODE  # для обратной совмес
 BOTHOST_VERSION = "9.9"
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
-# User projects run in separate Docker containers by default. "process" is an
-# explicit, unsafe compatibility mode and must never be used for untrusted code.
-BOT_RUNTIME = os.environ.get("BOT_RUNTIME", "docker").strip().lower()
+# Linux/production defaults to isolated Docker containers. On Windows local
+# development defaults to process mode because Docker Desktop/WSL2 may not be
+# available. Process mode is NOT a security boundary: use it only for trusted bots.
+_default_bot_runtime = "process" if os.name == "nt" else "docker"
+BOT_RUNTIME = os.environ.get("BOT_RUNTIME", _default_bot_runtime).strip().lower()
 BOT_DOCKER_IMAGE = os.environ.get("BOT_DOCKER_IMAGE", "bothost-userbot:py312").strip()
 _requested_docker_network = os.environ.get("BOT_DOCKER_NETWORK", "bridge").strip().lower()
 # Never allow host networking for customer code.
@@ -1216,23 +1218,44 @@ dp.callback_query.middleware(BanMiddleware())
 # ═══════════════════════════════════════════════════════════════
 
 WRAPPER_CODE = r'''#!/usr/bin/env python3
-import os, sys, subprocess, time, signal, hashlib, re, venv, json, shutil
+import os, sys, subprocess, time, signal, hashlib, re, venv, json, shutil, tempfile
 try:
     import fcntl
 except ImportError:
     fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 
 def pip_run(args, **kwargs):
-    """Serialize pip writes across user projects to avoid concurrent disk/cache spikes."""
-    lock = open(os.path.join("/tmp", "bothost-pip-install.lock"), "a")
+    """Serialize pip writes across projects on Linux and Windows."""
+    lock_path = os.path.join(tempfile.gettempdir(), "bothost-pip-install.lock")
+    lock = open(lock_path, "a+b")
+    locked = False
     try:
         if fcntl is not None:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            locked = True
+        elif msvcrt is not None:
+            lock.seek(0, os.SEEK_END)
+            if lock.tell() == 0:
+                lock.write(b"0")
+                lock.flush()
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            locked = True
         return subprocess.run(args, **kwargs)
     finally:
-        if fcntl is not None:
+        if locked and fcntl is not None:
             try:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+        elif locked and msvcrt is not None:
+            try:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
             except Exception:
                 pass
         lock.close()
@@ -1585,6 +1608,12 @@ async def stop_user_bot(bot_id):
             try:
                 if BOT_RUNTIME == "process" and os.name == "posix":
                     os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                elif BOT_RUNTIME == "process" and os.name == "nt":
+                    # Terminating wrapper.py alone leaves its child bot.py alive on Windows.
+                    await asyncio.to_thread(
+                        subprocess.run, ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False
+                    )
                 else:
                     proc.terminate()
                 await asyncio.to_thread(proc.wait, timeout=5)
