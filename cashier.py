@@ -75,6 +75,7 @@ OWNER_TARGET_HTML = html.escape(OWNER_TARGET)
 GROQ_API_KEY = os.environ.get("CASHIER_GROQ_API_KEY", "").strip() or os.environ.get("GROQ_API_KEY", "").strip()
 GROQ_BASE_URL = os.environ.get("GROQ_BASE_URL", "https://api.groq.com/openai/v1").strip()
 VISION_MODEL = os.environ.get("GROQ_VISION_MODEL", "qwen/qwen3.8-27b").strip()
+VISION_FALLBACK_MODEL = os.environ.get("GROQ_VISION_FALLBACK_MODEL", "").strip()
 SYNC_CHANNEL_ID = int(os.environ.get("SYNC_CHANNEL_ID", "0"))
 SYNC_SECRET = os.environ.get("SYNC_SECRET", "").strip()
 
@@ -1062,34 +1063,76 @@ def parse_int(value):
 
 
 async def _vision_request(content):
-    """Запрос к Groq Vision; не повторяем заведомо бесполезные ошибки доступа."""
-    base = {"model": VISION_MODEL, "messages": [{"role": "user", "content": content}],
-            "temperature": 0.05, "max_completion_tokens": 500}
-    attempts = [{**base, "reasoning_effort": "none", "response_format": {"type": "json_object"}},
-                {**base, "response_format": {"type": "json_object"}},
-                base]
+    """Groq Vision с совместимыми параметрами и явным резервом модели.
+
+    401 означает неверный/отозванный ключ и не лечится сменой модели.
+    403 может означать запрет модели для организации: пробуем резервную
+    vision-модель только если владелец явно её настроил.
+    """
+    model_names = [VISION_MODEL]
+    if VISION_FALLBACK_MODEL and VISION_FALLBACK_MODEL not in model_names:
+        model_names.append(VISION_FALLBACK_MODEL)
+
     last = None
-    for i, params in enumerate(attempts, 1):
-        try:
-            r = await groq_client.chat.completions.create(**params)
-            return r.choices[0].message.content
-        except Exception as e:
-            last = e
-            status = getattr(e, "status_code", None)
-            body = getattr(e, "body", None) or getattr(e, "response", None)
-            log.error("Groq Vision attempt %s/%s failed: status=%s error=%s body=%s",
-                      i, len(attempts), status, str(e)[:800], str(body)[:1200] if body else "-")
-            # 401/403 — ключ или доступ к проекту/модели. Повтор с другими
-            # параметрами не поможет и только задержит ручную проверку.
-            if status in (401, 403):
-                raise RuntimeError(
-                    f"Groq API вернул HTTP {status}. Проверь CASHIER_GROQ_API_KEY/GROQ_API_KEY, "
-                    f"права API-ключа и доступ организации к модели {VISION_MODEL}."
-                ) from e
-            # Перебираем совместимые параметры только при ошибках формата запроса.
-            if status not in (None, 400, 422) and i < len(attempts):
-                raise
-    raise last
+    for model_index, model_name in enumerate(model_names):
+        base = {
+            "model": model_name,
+            "messages": [{"role": "user", "content": content}],
+            "temperature": 0.05,
+            "max_completion_tokens": 500,
+        }
+        attempts = [
+            {**base, "reasoning_effort": "none", "response_format": {"type": "json_object"}},
+            {**base, "response_format": {"type": "json_object"}},
+            base,
+        ]
+        for attempt_index, params in enumerate(attempts, 1):
+            try:
+                response = await groq_client.chat.completions.create(**params)
+                answer = response.choices[0].message.content
+                if not answer:
+                    raise RuntimeError(f"Модель {model_name} вернула пустой ответ.")
+                if model_name != VISION_MODEL:
+                    log.warning("Groq Vision успешно переключился на резервную модель %s", model_name)
+                return answer
+            except Exception as exc:
+                last = exc
+                status = getattr(exc, "status_code", None)
+                body = getattr(exc, "body", None) or getattr(exc, "response", None)
+                log.error(
+                    "Groq Vision model=%s attempt=%s/%s status=%s error=%s body=%s",
+                    model_name, attempt_index, len(attempts), status,
+                    str(exc)[:800], str(body)[:1200] if body else "-"
+                )
+                if status == 401:
+                    raise RuntimeError(
+                        "Groq API вернул HTTP 401: API-ключ неверный, отозван или не относится к этому проекту."
+                    ) from exc
+                if status == 403:
+                    # Do not retry the same model with different request parameters.
+                    if model_index + 1 < len(model_names):
+                        log.warning(
+                            "Groq запретил модель %s (HTTP 403); пробую явно заданную резервную модель.",
+                            model_name
+                        )
+                        break
+                    raise RuntimeError(
+                        f"Groq API вернул HTTP 403 для модели {model_name}. "
+                        "Проверь лимиты/права организации и доступ ключа к модели. "
+                        "Если задана резервная vision-модель, проверь её доступ отдельно."
+                    ) from exc
+                # Only format/parameter errors justify retrying the same model.
+                if status not in (None, 400, 422):
+                    raise
+        else:
+            # All parameter variants for this model failed.
+            continue
+        # A 403 caused the inner loop to break; move to the configured fallback.
+        continue
+
+    if last:
+        raise last
+    raise RuntimeError("Не удалось выполнить запрос Groq Vision: модели не настроены.")
 
 
 async def analyze_two_images(img1, img2, plan_id, tz_offset, tz_name):
