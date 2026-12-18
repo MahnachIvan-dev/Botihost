@@ -1266,7 +1266,7 @@ if venv_created:
         print(f"[ BotHost ] Ошибка создания .venv: {exc}", flush=True); sys.exit(29)
 
 IMPORT_TO_PACKAGE = {
-    "telegram":"python-telegram-bot", "PIL":"Pillow", "cv2":"opencv-python",
+    "telegram":"python-telegram-bot", "telebot":"pyTelegramBotAPI", "PIL":"Pillow", "cv2":"opencv-python",
     "bs4":"beautifulsoup4", "dotenv":"python-dotenv", "yaml":"PyYAML",
     "Crypto":"pycryptodome", "dateutil":"python-dateutil", "jwt":"PyJWT",
     "multipart":"python-multipart", "fitz":"PyMuPDF", "openai":"openai",
@@ -1286,7 +1286,7 @@ IMPORT_TO_PACKAGE = {
 
 def local_module_exists(name):
     rel = name.replace(".", os.sep)
-    return os.path.isfile(rel + ".py") or os.path.isfile(os.path.join(rel, "__init__.py"))
+    return os.path.isfile(rel + ".py") or os.path.isdir(rel)
 
 def scan_missing_imports():
     imports = set()
@@ -1346,7 +1346,7 @@ try:
 except OSError: old_hash = ""
 
 # A recreated virtualenv invalidates the old dependency marker.
-if req_files and (venv_created or req_hash != old_hash):
+if req_files:
     for req_file in req_files:
         if shutil.disk_usage(".").free < 256 * 1024 * 1024:
             print("[ BotHost ] Недостаточно места для установки зависимостей.", flush=True); sys.exit(28)
@@ -1765,7 +1765,7 @@ def list_bot_files(bot_id):
         dirs[:] = [d for d in dirs
                    if d not in {".venv", "__pycache__", ".git"} and not (base / d).is_symlink()]
         for name in fs:
-            if name in ("wrapper.py", "bot.log", ".requirements.installed"):
+            if name in ("wrapper.py", "bot.log", ".requirements.installed", ".bothost-ready"):
                 continue
             path = base / name
             try:
